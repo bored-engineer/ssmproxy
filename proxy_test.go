@@ -26,6 +26,7 @@ type fakeForwarder struct {
 	dst    destination
 	done   chan struct{}
 	end    func()
+	reason string
 	closed atomic.Bool
 }
 
@@ -50,6 +51,8 @@ func (f *fakeForwarder) Err() error {
 		return nil
 	}
 }
+
+func (f *fakeForwarder) CloseReason() string { return f.reason }
 
 func (f *fakeForwarder) Close() error {
 	f.end()

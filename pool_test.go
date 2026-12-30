@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -148,5 +150,46 @@ func TestPoolDiscardsLateDial(t *testing.T) {
 	conn, err := p.Dial(t.Context(), destination{"db", 1})
 	if conn != nil || !errors.Is(err, net.ErrClosed) || !closed {
 		t.Errorf("got %v, %v, closed=%t, want late connection closed and net.ErrClosed", conn, err, closed)
+	}
+}
+
+// failingForwarder can't be closed cleanly.
+type failingForwarder struct{ stubForwarder }
+
+func (f *failingForwarder) Close() error {
+	_ = f.fakeForwarder.Close()
+	return errors.New("unacknowledged output")
+}
+
+func TestPoolLogsEnd(t *testing.T) {
+	const refusal = "Forwarding to IP address 169.254.169.254 is forbidden."
+	for name, tc := range map[string]struct {
+		reason string
+		ends   bool // by itself
+		want   string
+	}{
+		"with a reason":    {refusal, true, `level=WARN msg="session ended" destination=db:1 reason="` + refusal + `"`},
+		"without a reason": {"", true, `level=WARN msg="session ended" destination=db:1 reason=EOF`},
+		"closed by us":     {"", false, `level=WARN msg="closing session" destination=db:1 error="unacknowledged output"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var log logBuffer
+			done := make(chan struct{})
+			fake := &fakeForwarder{dst: destination{"db", 1}, done: done, reason: tc.reason, end: sync.OnceFunc(func() { close(done) })}
+			p := newPool(func(context.Context, destination) (forwarder, error) {
+				return &failingForwarder{stubForwarder{fake}}, nil
+			}, 0, slog.New(slog.NewTextHandler(&log, nil)))
+			if _, err := p.Dial(t.Context(), destination{"db", 1}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ends {
+				fake.end()
+				eventually(t, "the session to end", func() bool { return strings.Contains(log.String(), "session ended") })
+			}
+			p.Close()
+			if got := log.String(); !strings.Contains(got, tc.want) || strings.Count(got, "level=WARN") != 1 {
+				t.Errorf("got log:\n%s\nwant a single warning: %s", got, tc.want)
+			}
+		})
 	}
 }

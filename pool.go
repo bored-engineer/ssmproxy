@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -90,6 +91,7 @@ type forwarder interface {
 	Dial(context.Context) (net.Conn, error)
 	Done() <-chan struct{}
 	Err() error
+	CloseReason() string
 	Close() error
 }
 
@@ -367,15 +369,20 @@ func (p *pool) run(t *tunnel) {
 	}
 	p.mu.Unlock()
 
+	ended := false
 	select {
 	case <-fwd.Done():
-		log.Warn("session ended", "reason", fwd.Err())
+		ended = true
+		// The agent explains why it refuses a destination.
+		log.Warn("session ended", "reason", cmp.Or(fwd.CloseReason(), fmt.Sprint(fwd.Err())))
 	case <-t.ctx.Done():
 		log.Info("closing session")
 	}
 	t.cancel() // stop pending dials before waiting for the forwarder to close
 	p.remove(t)
-	if err := fwd.Close(); err != nil {
+	if err := fwd.Close(); err != nil && ended {
+		log.Debug("closing session", "error", err) // a consequence of the end
+	} else if err != nil {
 		log.Warn("closing session", "error", err)
 	}
 }
