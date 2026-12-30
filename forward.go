@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -38,12 +39,22 @@ func parseForward(s string) (localForward, error) {
 	return localForward{net.JoinHostPort(bind, port), dst}, nil
 }
 
+func ipv6Literal(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Is6()
+}
+
 // splitForward splits s at colons that are not in brackets, which it removes.
 func splitForward(s string) (fields []string, ok bool) {
 	for {
 		var field string
 		if rest, bracketed := strings.CutPrefix(s, "["); bracketed {
 			if field, s, ok = strings.Cut(rest, "]"); !ok {
+				return nil, false
+			}
+			// Brackets quote IPv6 literals only. In particular, [] must
+			// not turn into an empty bind address (all interfaces).
+			if !ipv6Literal(field) {
 				return nil, false
 			}
 			if s != "" && s[0] != ':' {
@@ -55,6 +66,9 @@ func splitForward(s string) (fields []string, ok bool) {
 				end = len(s)
 			}
 			field, s = s[:end], s[end:]
+			if strings.ContainsAny(field, "[]") {
+				return nil, false
+			}
 		}
 		fields = append(fields, field)
 		if s == "" {

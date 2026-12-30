@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,5 +102,61 @@ func TestHTTPDialShutdown(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("dial outlived server shutdown")
+	}
+}
+
+func TestRequestTrailers(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "hello" {
+			t.Errorf("body = %q, %v", body, err)
+		}
+		for _, key := range []string{"X-Hop", "Proxy-Authorization"} {
+			if _, ok := r.Trailer[key]; ok {
+				t.Errorf("received hop-by-hop trailer %q", key)
+			}
+		}
+		io.WriteString(w, strings.Join(r.Trailer.Values("X-Checksum"), ","))
+	}))
+	defer origin.Close()
+	conn := dialTCP(t, startProxy(t, &fakeSSM{}))
+	io.WriteString(conn, "POST "+origin.URL+"/ HTTP/1.1\r\nHost: x\r\n"+
+		"Transfer-Encoding: chunked\r\nConnection: X-Hop\r\n"+
+		"Trailer: X-Checksum, X-Hop, Proxy-Authorization\r\n\r\n"+
+		"5\r\nhello\r\n0\r\nX-Checksum: abc\r\nX-Checksum: def\r\n"+
+		"X-Hop: local\r\nProxy-Authorization: local\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "abc,def" {
+		t.Fatalf("origin received trailer %q, %v, want abc,def", body, err)
+	}
+}
+
+func TestUpgradeEarlyData(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+		io.CopyN(conn, rw, 5)
+	}))
+	defer origin.Close()
+	conn := dialTCP(t, startProxy(t, &fakeSSM{}))
+	io.WriteString(conn, "GET "+origin.URL+"/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nhello")
+	r := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %v, %v", resp, err)
+	}
+	body := make([]byte, 5)
+	if _, err := io.ReadFull(r, body); err != nil || string(body) != "hello" {
+		t.Fatalf("upgrade echo = %q, %v", body, err)
 	}
 }

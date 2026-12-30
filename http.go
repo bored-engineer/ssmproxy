@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -63,8 +64,9 @@ func (s *server) httpHandler(serveCtx context.Context) *httpHandler {
 			// ReverseProxy sanitizes these for servers that trust it. A forward
 			// proxy should pass on what the client sent.
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			forwardTrailers(r)
 			for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-				if v, ok := r.In.Header[name]; ok && !connectionHeader(r.In.Header, name) {
+				if v, ok := r.In.Header[name]; ok && !hopHeader(r.In.Header, name) {
 					r.Out.Header[name] = slices.Clone(v)
 				}
 			}
@@ -77,9 +79,43 @@ func (s *server) httpHandler(serveCtx context.Context) *httpHandler {
 	return h
 }
 
-// Headers named by Connection apply only to this hop. Never restore them
-// after ReverseProxy has stripped them.
-func connectionHeader(header http.Header, name string) bool {
+// Trailer values arrive at EOF, after ReverseProxy has cloned the request.
+// Forward only fields announced by the client that belong at the destination.
+func forwardTrailers(r *httputil.ProxyRequest) {
+	if len(r.Out.Trailer) == 0 || r.Out.Body == nil {
+		return
+	}
+	for name := range r.Out.Trailer {
+		if hopHeader(r.In.Header, name) {
+			delete(r.Out.Trailer, name)
+		}
+	}
+	r.Out.Body = &trailerBody{r.Out.Body, r.In.Trailer, r.Out.Trailer}
+}
+
+type trailerBody struct {
+	io.ReadCloser
+	in, out http.Header
+}
+
+func (b *trailerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		for name := range b.out {
+			b.out[name] = slices.Clone(b.in[name])
+		}
+	}
+	return n, err
+}
+
+// hopHeader reports whether a canonical header name applies only to this
+// hop, either by definition or because it was named by Connection.
+func hopHeader(header http.Header, name string) bool {
+	switch name {
+	case "Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+		return true
+	}
 	for _, line := range header.Values("Connection") {
 		for token := range strings.SplitSeq(line, ",") {
 			if strings.EqualFold(strings.TrimSpace(token), name) {
@@ -158,11 +194,28 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			stop := context.AfterFunc(r.Context(), func() { _ = client.Close() })
 			defer stop()
 		}
+		if r.Header.Get("Upgrade") != "" {
+			w = upgradeWriter{w}
+		}
 		h.forward.ServeHTTP(w, r)
 	default:
 		// Includes requests by web pages that try to reach local servers.
 		http.Error(w, "ssmproxy: this is a proxy, not a web server", http.StatusBadRequest)
 	}
+}
+
+// ReverseProxy reads the hijacked connection directly after an upgrade.
+// Include any bytes that net/http buffered while reading the headers.
+type upgradeWriter struct{ http.ResponseWriter }
+
+func (w upgradeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &bufferedConn{Conn: conn, r: rw.Reader}, rw, nil
 }
 
 func (h *httpHandler) connect(w http.ResponseWriter, r *http.Request) {
@@ -183,16 +236,14 @@ func (h *httpHandler) connect(w http.ResponseWriter, r *http.Request) {
 		badGateway(w, err)
 		return
 	}
-	conn, rw, err := http.NewResponseController(w).Hijack()
+	client, _, err := upgradeWriter{w}.Hijack()
 	if err != nil {
 		_ = remote.Close()
 		badGateway(w, err)
 		return
 	}
-	// The client may have sent tunnel data along with CONNECT.
-	client := &bufferedConn{Conn: conn, r: rw.Reader}
-	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-		_ = conn.Close()
+	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		_ = client.Close()
 		_ = remote.Close()
 		return
 	}

@@ -9,10 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,49 +40,71 @@ type options struct {
 	verbose bool
 }
 
-func main() {
+func parseOptions(args []string, stderr io.Writer) (options, error) {
 	var o options
-	pflag.CommandLine.SortFlags = false
-	pflag.StringVar(&o.listen, "listen", "127.0.0.1:1080", "`address` to serve the HTTP and SOCKS5 proxy on, empty to disable")
-	pflag.FuncP("local", "L", "forward a local port to a destination, as `[bind_address:]port:host:hostport`; may be repeated", func(s string) error {
+	flags := pflag.NewFlagSet("ssmproxy", pflag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.SortFlags = false
+	flags.StringVar(&o.listen, "listen", "127.0.0.1:1080", "`address` to serve the HTTP and SOCKS5 proxy on, empty to disable")
+	flags.FuncP("local", "L", "forward a local port to a destination, as `[bind_address:]port:host:hostport`; may be repeated", func(s string) error {
 		f, err := parseForward(s)
 		if err == nil {
 			o.locals = append(o.locals, f)
 		}
 		return err
 	})
-	pflag.StringVar(&o.region, "region", "", "AWS `region` of the instance (default from the environment or profile)")
-	pflag.StringVar(&o.profile, "profile", "", "AWS shared config `profile`")
-	pflag.StringVar(&o.reason, "reason", "", "`text` recorded in the SSM session history")
-	pflag.DurationVar(&o.idle, "idle-timeout", 5*time.Minute, "close the session of a destination after this long without connections, 0 to disable")
-	pflag.IntVar(&o.max, "sessions", 1, "use up to this `number` of sessions per destination, each with its own throughput limit")
-	pflag.BoolVar(&o.fast, "fast", false, "disable the 1 MB/s limit on sending to a destination")
-	pflag.BoolVarP(&o.verbose, "verbose", "v", false, "log every connection")
-	pflag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: ssmproxy [flags] <target>...\n\n"+
+	flags.StringVar(&o.region, "region", "", "AWS `region` of the instance (default from the environment or profile)")
+	flags.StringVar(&o.profile, "profile", "", "AWS shared config `profile`")
+	flags.StringVar(&o.reason, "reason", "", "`text` recorded in the SSM session history")
+	flags.DurationVar(&o.idle, "idle-timeout", 5*time.Minute, "close the session of a destination after this long without connections, 0 to disable")
+	flags.IntVar(&o.max, "sessions", 1, "use up to this `number` of sessions per destination, each with its own throughput limit")
+	flags.BoolVar(&o.fast, "fast", false, "disable the 1 MB/s limit on sending to a destination")
+	flags.BoolVarP(&o.verbose, "verbose", "v", false, "log every connection")
+	flags.Usage = func() {
+		fmt.Fprint(stderr, "usage: ssmproxy [flags] <target>...\n\n"+
 			"A target is the ID of an instance, or selects one by VPC, subnet or security group ID,\n"+
 			"private IPv4 address, Name tag, or any filter of EC2 such as tag:Role=bastion.\n\n")
-		pflag.PrintDefaults()
+		flags.PrintDefaults()
 	}
-	pflag.Parse()
-	if pflag.NArg() == 0 {
-		pflag.Usage()
-		os.Exit(2)
+	if err := flags.Parse(args); err != nil {
+		return options{}, err
+	}
+	o.targets = flags.Args()
+	if len(o.targets) == 0 {
+		flags.Usage()
+		return options{}, errors.New("no target")
 	}
 	if o.max < 1 {
-		fmt.Fprintln(os.Stderr, "ssmproxy: --sessions must be at least 1")
-		os.Exit(2)
+		return options{}, errors.New("--sessions must be at least 1")
 	}
 	if o.idle < 0 {
-		fmt.Fprintln(os.Stderr, "ssmproxy: --idle-timeout must not be negative")
-		os.Exit(2)
+		return options{}, errors.New("--idle-timeout must not be negative")
 	}
-	if o.listen == "" && len(o.locals) == 0 {
-		fmt.Fprintln(os.Stderr, "ssmproxy: nothing to listen on: set --listen or --local")
-		os.Exit(2)
+	if o.listen == "" {
+		if len(o.locals) == 0 {
+			return options{}, errors.New("nothing to listen on: set --listen or --local")
+		}
+	} else {
+		host, _, err := net.SplitHostPort(o.listen)
+		if err != nil {
+			return options{}, fmt.Errorf("--listen: %w", err)
+		}
+		if strings.HasPrefix(o.listen, "[") && !ipv6Literal(host) {
+			return options{}, fmt.Errorf("--listen: invalid IPv6 address %q", host)
+		}
 	}
-	o.targets = pflag.Args()
+	return o, nil
+}
 
+func main() {
+	o, err := parseOptions(os.Args[1:], os.Stderr)
+	if errors.Is(err, pflag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ssmproxy:", err)
+		os.Exit(2)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	context.AfterFunc(ctx, stop) // a second signal exits immediately

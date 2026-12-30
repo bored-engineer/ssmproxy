@@ -36,7 +36,7 @@ ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastio
 | Flag | Default | |
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:1080` | Address to serve the proxy on, empty to disable (when using `-L`) |
-| `-L`, `--local` | | Forward a local port, as `[bind_address:]port:host:hostport`. Binds to `127.0.0.1` by default, `*` is all interfaces |
+| `-L`, `--local` | | Forward a local port, as `[bind_address:]port:host:hostport`. Binds to `127.0.0.1` by default. An explicit `*` or empty bind address selects all interfaces |
 | `--profile`, `--region` | from the environment | AWS configuration |
 | `--idle-timeout` | `5m` | Close a session after this long without connections, `0` to disable |
 | `--sessions` | `1` | Use up to this many sessions per destination, see [Throughput](#throughput) |
@@ -92,7 +92,8 @@ Many graphical clients have a setting for a SOCKS proxy, and JDBC drivers genera
 `-DsocksProxyHost=127.0.0.1 -DsocksProxyPort=1080`.
 
 `psql` and `mysql` do not support proxies. Forward a local port with `-L` instead, which has the syntax of `ssh -L` and
-may be repeated:
+may be repeated. Enclose IPv6 literals in brackets, for example `-L '[::1]:5432:[fd00::1]:5432'`. To run only the
+port forwards, pass `--listen=`.
 
 ```bash
 ssmproxy -L 5432:mypg.abc123.us-east-1.rds.amazonaws.com:5432 -L 3306:mysql.abc123.us-east-1.rds.amazonaws.com:3306 i-0123456789abcdef0
