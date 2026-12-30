@@ -1,0 +1,185 @@
+# The AWS resources used by workflows/e2e.yml. Prefer an AWS account without
+# anything else in it, although the role can only launch small instances.
+#
+#   aws cloudformation deploy --stack-name ssmproxy-e2e \
+#     --template-file .github/e2e-aws.yml --capabilities CAPABILITY_NAMED_IAM
+#
+# Add CreateOIDCProvider=true to --parameter-overrides if the account does not
+# have a provider for GitHub Actions yet.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: End-to-end tests of github.com/bored-engineer/ssmproxy
+
+Parameters:
+  Subject:
+    Description: >-
+      The workflow runs that may assume the role. GitHub includes the immutable IDs
+      of the owner and the repository, see
+      https://api.github.com/repos/bored-engineer/ssmproxy/actions/oidc/customization/sub
+    Type: String
+    Default: repo:bored-engineer@541842/ssmproxy@1518480472:ref:refs/heads/main
+  CreateOIDCProvider:
+    Description: An account can only have one provider for GitHub Actions.
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+Conditions:
+  CreateOIDCProvider: !Equals [!Ref CreateOIDCProvider, 'true']
+
+Resources:
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOIDCProvider
+    DeletionPolicy: Retain # other workflows may have started to use it
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # Used by the launched instances. AmazonSSMManagedInstanceCore is not used
+  # because it allows reading all parameters in the Parameter Store.
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ssmproxy-e2e-instance
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sessions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: ssmproxy-e2e
+      Roles: [!Ref InstanceRole]
+
+  # Assumed by the workflow.
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ssmproxy-e2e-workflow
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref Subject
+              # Session IDs start with this name, which limits the role to its own.
+              StringLike: {sts:RoleSessionName: ssmproxy-e2e-*}
+      Policies:
+        - PolicyName: instances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Describe
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSubnets
+                  - ssm:DescribeInstanceInformation
+                  - ssm:GetConnectionStatus
+                Resource: '*'
+              - Sid: LaunchSmallTaggedInstances
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Name: ssmproxy-ephemeral
+                    ec2:InstanceType: t4g.nano
+                    ec2:MetadataHttpTokens: required
+                  ArnEquals: {ec2:InstanceProfile: !GetAtt InstanceProfile.Arn}
+              - Sid: WithSmallTaggedVolumes
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*'
+                Condition:
+                  StringEquals: {aws:RequestTag/Name: ssmproxy-ephemeral}
+                  NumericLessThanEquals: {ec2:VolumeSize: '8'}
+              - Sid: WithImagesOfAmazon
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}::image/*'
+                Condition:
+                  StringEquals: {ec2:Owner: amazon}
+              - Sid: InTheAccount
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
+              - Sid: FindImage
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/ami-amazon-linux-latest/*'
+              - Sid: TagOnLaunch
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  StringEquals: {ec2:CreateAction: RunInstances}
+              - Sid: UseInstanceRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt InstanceRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+              - Sid: TerminateTaggedInstances
+                Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: '*'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Name: ssmproxy-ephemeral}
+        - PolicyName: sessions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseTaggedInstances
+                Effect: Allow
+                Action: ssm:StartSession
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: {ssm:resourceTag/Name: ssmproxy-ephemeral}
+              - Sid: UseDocuments
+                Effect: Allow
+                Action: ssm:StartSession
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartPortForwardingSession'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartPortForwardingSessionToRemoteHost'
+              - Sid: UseOwnSessions
+                Effect: Allow
+                Action:
+                  - ssm:ResumeSession
+                  - ssm:TerminateSession
+                  - ssmmessages:OpenDataChannel
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:session/ssmproxy-e2e-*'
+
+Outputs:
+  WorkflowRoleArn:
+    Description: The value of the E2E_ROLE_ARN variable of the repository.
+    Value: !GetAtt WorkflowRole.Arn
+  InstanceProfile:
+    Description: The value of the E2E_INSTANCE_PROFILE variable of the repository.
+    Value: !Ref InstanceProfile

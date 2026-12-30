@@ -1,0 +1,96 @@
+# Runs ssmproxy with instances that it launches by --ephemeral, which cost less
+# than $0.01. The weekly run uses the latest Amazon Linux, to notice if a new
+# version of it or of the SSM agent breaks something. ../e2e-aws.yml has the AWS
+# side.
+#
+# It needs these variables of the repository, and is skipped without them:
+#
+#   E2E_ROLE_ARN          the WorkflowRoleArn output of the stack
+#   E2E_INSTANCE_PROFILE  the InstanceProfile output of the stack
+#   E2E_AWS_REGION        the region of the stack
+#   E2E_VPC               a VPC in it with a public subnet, such as the default one
+name: e2e
+run-name: e2e of ${{ inputs.ref || 'main' }}
+
+# Never trigger this by pull requests: their code would run with access to AWS.
+# The role only trusts workflows of the main branch, so start it from there.
+on:
+  schedule:
+    - cron: '53 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          What to test. It gets access to the AWS account of the tests, so review
+          pull requests first and pass the full SHA of the reviewed commit.
+        default: main
+
+permissions: {}
+
+# The cleanup terminates all instances, so runs must not overlap.
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    if: vars.E2E_ROLE_ARN != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false # the tested code must not write to the cache of main
+      - name: Build
+        run: |
+          go build -race -o /dev/null .
+          go test -c -race -o "$RUNNER_TEMP/e2e.test" .
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          role-session-name: ssmproxy-e2e-${{ github.run_id }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Run tests
+        run: '"$RUNNER_TEMP/e2e.test" -test.v -test.run "^TestEndToEnd" -test.timeout 15m'
+        env:
+          SSMPROXY_E2E_VPC: ${{ vars.E2E_VPC }}
+          SSMPROXY_E2E_INSTANCE_PROFILE: ${{ vars.E2E_INSTANCE_PROFILE }}
+
+  # In a job of its own so that it also runs if the test job is cancelled or its
+  # runner is lost. It includes what earlier runs may have left behind.
+  cleanup:
+    needs: test
+    if: always() && needs.test.result != 'skipped'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          role-session-name: ssmproxy-e2e-${{ github.run_id }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Terminate instances
+        run: |
+          instances="$(aws ec2 describe-instances --filters Name=tag:Name,Values=ssmproxy-ephemeral \
+            Name=instance-state-name,Values=pending,running,stopping,stopped \
+            --query 'Reservations[].Instances[].[InstanceId]' --output text)"
+          for id in $instances; do
+            aws ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[].CurrentState.Name' --output text
+          done

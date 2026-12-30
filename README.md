@@ -88,8 +88,8 @@ if the wrong one is selected.
 
 ### Ephemeral instances
 
-With `--ephemeral`, the proxy launches an instance, waits until it is online in SSM, which usually takes about a minute,
-and terminates it on exit. The targets are where to launch it: the ID of a VPC, or of one or more subnets, and optionally
+With `--ephemeral`, the proxy launches an instance, waits until it is online in SSM, which usually takes less than a
+minute, and terminates it on exit. The targets are where to launch it: the ID of a VPC, or of one or more subnets, and optionally
 of security groups.
 
 ```bash
@@ -313,6 +313,8 @@ The tests need no access to AWS:
 ```bash
 go test -race ./...
 ```
+
+[End-to-end tests](e2e_test.go) with ephemeral instances run [weekly](.github/workflows/e2e.yml).
 
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
