@@ -1,0 +1,190 @@
+# ssmproxy
+
+An HTTP(S) and SOCKS5 proxy on localhost that connects to destinations from an EC2 instance, using
+[AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html).
+It reaches whatever the instance can reach, such as private EKS endpoints and RDS databases, without a VPN, SSH,
+inbound security group rules or the `session-manager-plugin`. Clients without proxy support can use forwarded local
+ports. Built on
+[ssmsession](https://github.com/bored-engineer/ssmsession).
+
+## Usage
+
+```bash
+go install github.com/bored-engineer/ssmproxy@latest
+```
+
+```bash
+ssmproxy --profile prod --region us-east-1 i-0123456789abcdef0
+```
+
+HTTP and SOCKS5 are served on the same port, `127.0.0.1:1080` by default:
+
+```bash
+curl -x http://127.0.0.1:1080 https://service.internal/
+```
+
+```bash
+curl -x socks5h://127.0.0.1:1080 https://service.internal/
+```
+
+The instance can also be [selected automatically](#targets), for example from a VPC:
+
+```bash
+ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastion
+```
+
+| Flag | Default | |
+| --- | --- | --- |
+| `--listen` | `127.0.0.1:1080` | Address to serve the proxy on |
+| `-L`, `--local` | | Forward a local port, as `[bind_address:]port:host:hostport`. Binds to `127.0.0.1` by default, `*` is all interfaces |
+| `--profile`, `--region` | from the environment | AWS configuration |
+| `--idle-timeout` | `5m` | Close a session after this long without connections, `0` to disable |
+| `--sessions` | `1` | Use up to this many sessions per destination, see [Throughput](#throughput) |
+| `--reason` | | Text recorded in the SSM session history |
+| `--fast` | | Disable the limit of about 1 MB/s on sending to a destination |
+| `-v`, `--verbose` | | Log every connection |
+
+### Targets
+
+| Target | |
+| --- | --- |
+| `i-0123456789abcdef0` | This instance |
+| `vpc-…`, `subnet-…`, `sg-…` | Instances in a VPC or subnet, or with a security group |
+| `10.0.0.1` | The instance with this primary private IPv4 address |
+| `bastion` | Instances with this `Name` tag |
+| `tag:Role=bastion` | Instances with this tag |
+| `availability-zone=us-east-1a` | Any other [filter of EC2](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html), as `filter=value` |
+| `mi-…`, `ecs:<cluster>_<task ID>_<runtime ID>` | A hybrid-activated node or ECS container, which can't be combined with other targets |
+
+Names and values may contain the wildcards `*` and `?`, which need quotes in most shells. Several targets narrow down the
+selection, except that those of the same kind are alternatives: `vpc-a vpc-b tag:Role=bastion` is a bastion in either
+VPC, and `i-a i-b` is either instance. The instances of an Auto Scaling group have the tag
+`tag:aws:autoscaling:groupName=<name>`.
+
+Only instances that are running, online in SSM and have a [supported agent](#requirements) are considered. If there are
+several, the first of these is used:
+
+1. On-demand instances before spot instances
+2. Those launched longest ago first
+3. By instance ID
+
+The selected instance is logged, and used for all destinations until a session can't be started because it is not
+connected or does not respond. Then the next one is used, and those that failed are only tried again after all others.
+Other errors, such as missing permissions, do not select another instance.
+
+Instances of the same VPC may be in security groups that can reach different destinations. Add a tag or security group
+if the wrong one is selected.
+
+### Kubernetes
+
+```yaml
+clusters:
+  - name: private
+    cluster:
+      server: https://0123456789ABCDEF.gr7.us-east-1.eks.amazonaws.com
+      proxy-url: http://127.0.0.1:1080
+```
+
+### Databases
+
+Many graphical clients have a setting for a SOCKS proxy, and JDBC drivers generally honor
+`-DsocksProxyHost=127.0.0.1 -DsocksProxyPort=1080`.
+
+`psql` and `mysql` do not support proxies. Forward a local port with `-L` instead, which has the syntax of `ssh -L` and
+may be repeated:
+
+```bash
+ssmproxy -L 5432:mypg.abc123.us-east-1.rds.amazonaws.com:5432 -L 3306:mysql.abc123.us-east-1.rds.amazonaws.com:3306 i-0123456789abcdef0
+```
+
+With `hostaddr`, `psql` still verifies the certificate against the real name:
+
+```bash
+psql "host=mypg.abc123.us-east-1.rds.amazonaws.com hostaddr=127.0.0.1 sslmode=verify-full sslrootcert=global-bundle.pem dbname=app user=me"
+```
+
+`mysql` needs `127.0.0.1`, as it takes `localhost` to mean a Unix socket. It can verify the certificate authority, but not
+the name:
+
+```bash
+mysql --host=127.0.0.1 --port=3306 --ssl-mode=VERIFY_CA --ssl-ca=global-bundle.pem --user=me -p app
+```
+
+### Throughput
+
+A session is limited to about 1 MB/s in each direction, which all of its connections share. By default all connections
+to a destination use one session. With `--sessions` they are spread over several, which helps tools that transfer data
+over parallel connections:
+
+```bash
+ssmproxy --sessions 4 -L 5432:mypg.abc123.us-east-1.rds.amazonaws.com:5432 i-0123456789abcdef0
+```
+
+```bash
+pg_dump --host=127.0.0.1 --username=me --format=directory --jobs=4 --file=dump app
+```
+
+A single connection does not get any faster, as it can't be split over sessions. Another session is started when all
+others of the destination are in use, even if their connections are silent, and the new connection waits for it. If it
+can't be started, or not within 10 seconds, the connection shares one of the others.
+
+## How it works
+
+An SSM port forwarding session has a fixed destination, but can carry many connections. `ssmproxy` starts a session for
+the first connection to each `host:port`, shares it with later connections, and terminates it when it is idle or the
+proxy exits. The first connection to a destination is therefore slower than the rest. Sessions are started one at a
+time, as AWS allows only a few per second.
+
+Names are resolved by the instance if the client sends them. HTTP proxies always do, SOCKS5 clients may resolve them
+locally: use `socks5h://` where there is a choice. `localhost` is the instance itself.
+
+## Requirements
+
+The instance needs SSM agent 3.1.1374.0 or later. The caller needs these permissions:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:111122223333:instance/i-0123456789abcdef0",
+        "arn:aws:ssm:*::document/AWS-StartPortForwardingSession",
+        "arn:aws:ssm:*::document/AWS-StartPortForwardingSessionToRemoteHost"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ssm:ResumeSession", "ssm:TerminateSession"],
+      "Resource": "arn:aws:ssm:*:*:session/${aws:userid}-*"
+    }
+  ]
+}
+```
+
+Selecting an instance by anything other than its ID also needs `ec2:DescribeInstances` and
+`ssm:DescribeInstanceInformation`, which only support `"Resource": "*"`, and `ssm:StartSession` for the instances that may
+be selected.
+
+Sessions encrypted with KMS also need `kms:GenerateDataKey`. `AWS-StartPortForwardingSession` is only used for ports of
+the instance itself.
+
+## Limitations
+
+- **There is no authentication.** Any local user or process can use the proxy and forwarded ports, and so can anyone
+  who can reach them if `--listen` or `-L` bind to other than a loopback address.
+- The agent connects after the session has accepted a connection. If the destination refuses it, `CONNECT` and SOCKS5
+  clients see a successful connection that is closed immediately. The reason is logged.
+- Throughput is limited to about 1 MB/s per session and direction, as with the official plugin. `--fast` removes the
+  limit on sending. The agent limits what it sends itself, so receiving is not any faster. `--sessions` only helps
+  parallel connections.
+- Connections in the same session share flow control: one that is not read from can stall the others.
+- SSM ends sessions that are idle for 20 minutes by default, and all sessions after the maximum duration if one is
+  configured. This closes their connections. New connections start a new session.
+- Only local forwards are supported. SSM has no equivalent of `ssh -R`, which listens on the remote side.
+- SSM has no half-close. When a client stops sending, the connection is closed once the destination has been silent for
+  2 seconds.
+- A session per destination makes this a poor fit for general web browsing.
+- Only TCP is supported: SOCKS5 `BIND` and `UDP ASSOCIATE`, and SOCKS4, are not.
