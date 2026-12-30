@@ -282,6 +282,16 @@ the instance itself.
 
 - **There is no authentication.** Any local user or process can use the proxy and forwarded ports, and so can anyone
   who can reach them if `--listen` or `-L` bind to other than a loopback address.
+- **The agent refuses some destinations**, also if a name resolves to them. The session then ends with
+  `Forwarding to IP address … is forbidden`. This applies to:
+  - Its [deny list](https://github.com/aws/amazon-ssm-agent/blob/3.3.6133.0/agent/appconfig/constants.go#L282-L283),
+    such as the instance metadata service (`169.254.169.254`), the VPC DNS resolver, Amazon Time Sync and, in recent
+    versions, the credentials of ECS and EKS. It can be changed on the instance with
+    [`DeniedPortForwardingRemoteIPs`](https://github.com/aws/amazon-ssm-agent/blob/3.3.6133.0/README.md?plain=1#L222).
+  - The [first four addresses and the last one](https://github.com/aws/amazon-ssm-agent/blob/3.3.6133.0/agent/session/plugins/port/port.go#L413-L434)
+    of the primary CIDR block of the VPC, which include its DNS resolver.
+  - In recent versions, loopback addresses. `localhost`, `127.0.0.1` and `::1` still work, as `ssmproxy` uses another
+    document for the instance itself.
 - The agent connects after the session has accepted a connection. If the destination refuses it, `CONNECT` and SOCKS5
   clients see a successful connection that is closed immediately. The reason is logged.
 - Throughput is limited to about 1 MB/s per session and direction, as with the official plugin. `--fast` removes the
