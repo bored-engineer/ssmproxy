@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         go: ['1.26', stable] # the minimum in go.mod, and the latest
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +32,7 @@ jobs:
       - run: go test -race -timeout 5m ./...
 
   lint:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,12 +50,28 @@ jobs:
             exit 1
           fi
       - run: go mod tidy -diff
-      # Includes compiling the tests.
-      - name: Cross-compile
-        run: |
-          GOOS=windows go vet ./...
-          GOOS=darwin go vet ./...
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+  # Includes compiling the tests. The AWS SDK takes too long to compile for
+  # several platforms in one job, or on ubuntu-slim.
+  cross-compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [windows, darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+      - run: go vet ./...
+        env:
+          GOOS: ${{ matrix.goos }}
 
   vulnerabilities:
     runs-on: ubuntu-slim
