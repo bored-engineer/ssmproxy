@@ -1,6 +1,7 @@
 // Command ssmproxy is an HTTP(S) and SOCKS5 proxy that connects to destinations
 // from an EC2 instance, using AWS Systems Manager Session Manager. It can also
-// forward local ports to fixed destinations, for clients without proxy support.
+// forward local ports to fixed destinations, for clients without proxy support,
+// and launch an instance for as long as it runs.
 //
 //	ssmproxy [flags] <target>...
 package main
@@ -23,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/bored-engineer/ssmsession"
 	"github.com/spf13/pflag"
@@ -40,6 +42,9 @@ type options struct {
 	fast    bool
 	verbose bool
 	version bool
+
+	ephemeral bool // launch an instance, as configured by launch
+	launch    ephemeralOptions
 }
 
 func parseOptions(args []string, stderr io.Writer) (options, error) {
@@ -61,12 +66,29 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.DurationVar(&o.idle, "idle-timeout", 5*time.Minute, "close the session of a destination after this long without connections, 0 to disable")
 	flags.IntVar(&o.max, "sessions", 1, "use up to this `number` of sessions per destination, each with its own throughput limit")
 	flags.BoolVar(&o.fast, "fast", false, "disable the 1 MB/s limit on sending to a destination")
+	flags.BoolVar(&o.ephemeral, "ephemeral", false, "launch an instance in the target VPC or subnet, and terminate it on exit")
+	flags.StringVar(&o.launch.instanceType, "ephemeral-type", string(defaultInstanceType), "instance `type` to launch")
+	flags.StringVar(&o.launch.image, "ephemeral-ami", "", "`AMI` to launch, as an ID or resolve:ssm:<parameter> (default is the latest Amazon Linux 2023)")
+	flags.StringVar(&o.launch.profile, "ephemeral-instance-profile", "", "`name` or ARN of the IAM instance profile that lets the launched instance use SSM")
+	flags.FuncP("ephemeral-tag", "", "tag the launched instance, as `key=value`; may be repeated", func(s string) error {
+		key, value, err := parseTag(s)
+		if err == nil {
+			if o.launch.tags == nil {
+				o.launch.tags = map[string]string{}
+			}
+			o.launch.tags[key] = value
+		}
+		return err
+	})
+	flags.DurationVar(&o.launch.lifetime, "ephemeral-lifetime", defaultLifetime, "the launched instance terminates itself after this long, even if ssmproxy can't")
 	flags.BoolVarP(&o.verbose, "verbose", "v", false, "log every connection")
 	flags.BoolVar(&o.version, "version", false, "print the version and exit")
 	flags.Usage = func() {
 		fmt.Fprint(stderr, "usage: ssmproxy [flags] <target>...\n\n"+
 			"A target is the ID of an instance, or selects one by VPC, subnet or security group ID,\n"+
-			"private IPv4 address, Name tag, or any filter of EC2 such as tag:Role=bastion.\n\n")
+			"private IPv4 address, Name tag, or any filter of EC2 such as tag:Role=bastion.\n"+
+			"With --ephemeral, it is the ID of the VPC or subnet to launch an instance in, and of\n"+
+			"any security groups.\n\n")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -85,6 +107,24 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	if o.idle < 0 {
 		return options{}, errors.New("--idle-timeout must not be negative")
+	}
+	if o.ephemeral {
+		if o.launch.instanceType == "" {
+			return options{}, errors.New("--ephemeral-type must not be empty")
+		}
+		if o.launch.lifetime < minLifetime {
+			return options{}, fmt.Errorf("--ephemeral-lifetime must be at least %s", minLifetime)
+		}
+	} else {
+		var err error
+		flags.Visit(func(f *pflag.Flag) {
+			if strings.HasPrefix(f.Name, "ephemeral-") {
+				err = fmt.Errorf("--%s needs --ephemeral", f.Name)
+			}
+		})
+		if err != nil {
+			return options{}, err
+		}
 	}
 	if o.listen == "" {
 		if len(o.locals) == 0 {
@@ -143,7 +183,15 @@ func run(ctx context.Context, o options) error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	target, filters, err := parseTargets(o.targets)
+	var target string
+	var filters []ec2types.Filter
+	var place placement
+	var err error
+	if o.ephemeral {
+		place, err = parsePlacement(o.targets)
+	} else {
+		target, filters, err = parseTargets(o.targets)
+	}
 	if err != nil {
 		return err
 	}
@@ -166,11 +214,8 @@ func run(ctx context.Context, o options) error {
 		return fmt.Errorf("retrieving AWS credentials: %w", err)
 	}
 
-	sel := &selector{ec2: ec2.NewFromConfig(cfg), ssm: ssm.NewFromConfig(cfg), filters: filters, log: log, current: target}
-	if target, err = sel.target(ctx); err != nil {
-		return err
-	}
-
+	// Listen before looking for an instance, so that none is launched if the
+	// address is in use. Connections wait to be accepted until there is one.
 	var l net.Listener
 	if o.listen != "" {
 		l, err = listen(o.listen, log)
@@ -180,6 +225,7 @@ func run(ctx context.Context, o options) error {
 		defer l.Close()
 	}
 	locals := make(map[net.Listener]destination)
+	var forwards []net.Listener // in the order of the options
 	for _, f := range o.locals {
 		fl, err := listen(f.listen, log)
 		if err != nil {
@@ -187,7 +233,26 @@ func run(ctx context.Context, o options) error {
 		}
 		defer fl.Close()
 		locals[fl] = f.dst
-		log.Info("forwarding", "address", fl.Addr().String(), "destination", f.dst.String(), "target", target)
+		forwards = append(forwards, fl)
+	}
+
+	ec2Client, ssmClient := ec2.NewFromConfig(cfg), ssm.NewFromConfig(cfg)
+	if o.ephemeral {
+		launcher := &launcher{ec2: ec2Client, ssm: ssmClient, opts: o.launch, log: log, poll: 3 * time.Second}
+		id, terminate, err := launcher.start(ctx, place)
+		if err != nil {
+			return err
+		}
+		defer terminate()
+		target = id
+	}
+	sel := &selector{ec2: ec2Client, ssm: ssmClient, filters: filters, log: log, current: target, ephemeral: o.ephemeral}
+	if target, err = sel.target(ctx); err != nil {
+		return err
+	}
+
+	for _, fl := range forwards {
+		log.Info("forwarding", "address", fl.Addr().String(), "destination", locals[fl].String(), "target", target)
 	}
 	if l != nil {
 		log.Info("listening", "http", "http://"+l.Addr().String(), "socks", "socks5h://"+l.Addr().String(), "target", target)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,32 @@ func TestParseOptions(t *testing.T) {
 		o, err := parseOptions([]string{"--listen", address, "bastion"}, io.Discard)
 		if err != nil || o.listen != address {
 			t.Errorf("--listen %q: got %q, %v", address, o.listen, err)
+		}
+	}
+}
+
+func TestEphemeralOptions(t *testing.T) {
+	o, err := parseOptions([]string{"--ephemeral", "vpc-01234567"}, io.Discard)
+	if err != nil || !o.ephemeral || o.launch.instanceType != "t4g.nano" || o.launch.image != "" || o.launch.lifetime != 12*time.Hour {
+		t.Errorf("defaults: %+v, %v", o, err)
+	}
+	o, err = parseOptions([]string{
+		"--ephemeral", "--ephemeral-type=t3.nano", "--ephemeral-ami", "ami-1", "--ephemeral-instance-profile=ssm",
+		"--ephemeral-tag", "Owner=me", "--ephemeral-tag=a=b=c", "--ephemeral-tag", "empty=", "--ephemeral-lifetime=1h", "vpc-01234567",
+	}, io.Discard)
+	want := ephemeralOptions{"t3.nano", "ami-1", "ssm", map[string]string{"Owner": "me", "a": "b=c", "empty": ""}, time.Hour}
+	if err != nil || !reflect.DeepEqual(o.launch, want) {
+		t.Errorf("got %+v, %v, want %+v", o.launch, err, want)
+	}
+	for _, args := range [][]string{
+		{"--ephemeral"}, {"--ephemeral-type=t3.nano"}, {"--ephemeral-tag=a=b"}, {"--ephemeral", "--ephemeral-tag=a"},
+		{"--ephemeral", "--ephemeral-tag==b"}, {"--ephemeral", "--ephemeral-lifetime=0"}, {"--ephemeral", "--ephemeral-type="},
+	} {
+		if len(args) > 1 || args[0] != "--ephemeral" {
+			args = append(args, "vpc-01234567")
+		}
+		if _, err := parseOptions(args, io.Discard); err == nil {
+			t.Errorf("%q: expected an error", args)
 		}
 	}
 }

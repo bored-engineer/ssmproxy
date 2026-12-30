@@ -124,6 +124,8 @@ type selector struct {
 	filters []ec2types.Filter // nil if current is fixed
 	log     *slog.Logger
 
+	ephemeral bool // current was launched by this process
+
 	current         string
 	hasAlternatives bool
 	failedSeq       uint64
@@ -143,7 +145,11 @@ func (s *selector) markFailed(id string) {
 // reached, for example because the instance was terminated.
 func (s *selector) forward(ctx context.Context, start func(ctx context.Context, target string) (forwarder, error)) (forwarder, error) {
 	if s.filters == nil {
-		return start(ctx, s.current)
+		fwd, err := start(ctx, s.current)
+		if e := (*ssmtypes.TargetNotConnected)(nil); s.ephemeral && errors.As(err, &e) {
+			err = fmt.Errorf("the launched instance is gone, possibly because of --ephemeral-lifetime, restart ssmproxy to launch another: %w", err)
+		}
+		return fwd, err
 	}
 	tryInstance := func(id string, bounded bool) (forwarder, error) {
 		if !bounded {

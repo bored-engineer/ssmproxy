@@ -35,6 +35,12 @@ The instance can also be [selected automatically](#targets), for example from a 
 ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastion
 ```
 
+Without a suitable instance, have one [launched](#ephemeral-instances) for as long as the proxy runs:
+
+```bash
+ssmproxy --profile prod --region us-east-1 --ephemeral vpc-0123456789abcdef0
+```
+
 | Flag | Default | |
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:1080` | Address to serve the proxy on, empty to disable (when using `-L`) |
@@ -44,6 +50,7 @@ ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastio
 | `--sessions` | `1` | Use up to this many sessions per destination, see [Throughput](#throughput) |
 | `--reason` | | Text recorded in the SSM session history |
 | `--fast` | | Disable the limit of about 1 MB/s on sending to a destination |
+| `--ephemeral`, `--ephemeral-…` | | Launch an instance and terminate it on exit, see [Ephemeral instances](#ephemeral-instances) |
 | `-v`, `--verbose` | | Log every connection |
 | `--version` | | Print the version and exit |
 
@@ -78,6 +85,38 @@ Other errors, such as missing permissions, do not select another instance.
 
 Instances of the same VPC may be in security groups that can reach different destinations. Add a tag or security group
 if the wrong one is selected.
+
+### Ephemeral instances
+
+With `--ephemeral`, the proxy launches an instance, waits until it is online in SSM, which usually takes about a minute,
+and terminates it on exit. The targets are where to launch it: the ID of a VPC, or of one or more subnets, and optionally
+of security groups.
+
+```bash
+ssmproxy --ephemeral --ephemeral-instance-profile ssm --ephemeral-tag Owner=me vpc-0123456789abcdef0 sg-0123456789abcdef0
+```
+
+| Flag | Default | |
+| --- | --- | --- |
+| `--ephemeral-type` | `t4g.nano` | Instance type |
+| `--ephemeral-ami` | latest Amazon Linux 2023 | ID of an AMI, or `resolve:ssm:<parameter>`. The default matches the architecture of the instance type |
+| `--ephemeral-instance-profile` | | Name or ARN of the instance profile, see below |
+| `--ephemeral-tag` | `Name=ssmproxy-ephemeral` | Another tag for the instance, its volumes and network interface, as `key=value`. May be repeated |
+| `--ephemeral-lifetime` | `12h` | The instance terminates itself after this long |
+
+- **Permissions of the instance:** it needs an instance profile with the policy `AmazonSSMManagedInstanceCore`. This is not
+  necessary if
+  [Default Host Management Configuration](https://docs.aws.amazon.com/systems-manager/latest/userguide/fleet-manager-default-host-management-configuration.html)
+  is enabled in the region. The proxy does not create IAM resources.
+- **Subnet:** those with a default route to anything but an internet gateway, such as a NAT gateway, are preferred. In
+  a subnet with an internet gateway, the instance gets a public IPv4 address, which it needs to reach SSM. Subnets
+  without a default route are only used if there are no others or if specified, and need VPC endpoints for SSM.
+- **Security groups:** the default one of the VPC is used unless others are specified. They must allow outbound HTTPS to
+  SSM and connections to the destinations. No inbound rules are needed.
+- **Lifetime:** if the proxy can't terminate the instance, for example because it was killed or its credentials expired, the
+  instance still shuts down after `--ephemeral-lifetime`, which terminates it. This also happens while the proxy is in
+  use, and it has to be restarted then. A custom AMI must run user data with cloud-init for this.
+- **Cost:** in `us-east-1`, about $0.005 per hour, or $0.01 with a public address.
 
 ### Kubernetes
 
@@ -172,6 +211,69 @@ The instance needs SSM agent 3.1.1374.0 or later. The caller needs these permiss
 Selecting an instance by anything other than its ID also needs `ec2:DescribeInstances` and
 `ssm:DescribeInstanceInformation`, which only support `"Resource": "*"`, and `ssm:StartSession` for the instances that may
 be selected.
+
+`--ephemeral` needs the following instead, in addition to `ssm:ResumeSession` and `ssm:TerminateSession` as above.
+`iam:PassRole` is only needed with `--ephemeral-instance-profile`, for the role in it, and `ec2:DescribeInstanceTypes`
+only with `--ephemeral-type`.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceTypes",
+        "ec2:DescribeRouteTables",
+        "ec2:DescribeSubnets",
+        "ec2:RunInstances",
+        "ssm:DescribeInstanceInformation",
+        "ssm:GetConnectionStatus",
+        "ssm:GetServiceSetting"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetParameters",
+      "Resource": "arn:aws:ssm:*::parameter/aws/service/ami-amazon-linux-latest/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "*",
+      "Condition": {"StringEquals": {"ec2:CreateAction": "RunInstances"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/Name": "ssmproxy-ephemeral"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {"StringEquals": {"ssm:resourceTag/Name": "ssmproxy-ephemeral"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ssm:*::document/AWS-StartPortForwardingSession",
+        "arn:aws:ssm:*::document/AWS-StartPortForwardingSessionToRemoteHost"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::111122223333:role/ssm",
+      "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
+    }
+  ]
+}
+```
 
 Sessions encrypted with KMS also need `kms:GenerateDataKey`. `AWS-StartPortForwardingSession` is only used for ports of
 the instance itself.
