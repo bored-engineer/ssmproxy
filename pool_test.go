@@ -91,3 +91,62 @@ func TestPoolWaitForAvailableSession(t *testing.T) {
 		})
 	}
 }
+
+type dialingForwarder struct {
+	*fakeForwarder
+	dial func(context.Context) (net.Conn, error)
+}
+
+func (f *dialingForwarder) Dial(ctx context.Context) (net.Conn, error) {
+	return f.dial(ctx)
+}
+
+func newDialingPool(dial func(context.Context) (net.Conn, error)) *pool {
+	return newPool(func(context.Context, destination) (forwarder, error) {
+		done := make(chan struct{})
+		f := &fakeForwarder{done: done, end: func() { close(done) }}
+		return &dialingForwarder{f, dial}, nil
+	}, 0, slog.New(slog.DiscardHandler))
+}
+
+func TestPoolShutdownDuringDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		p := newDialingPool(func(ctx context.Context) (net.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := p.Dial(ctx, destination{"db", 1})
+			result <- err
+		}()
+		<-started
+		p.Close()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("got %v, want net.ErrClosed", err)
+			}
+		default:
+			t.Error("dial still pending after shutdown")
+		}
+	})
+}
+
+func TestPoolDiscardsLateDial(t *testing.T) {
+	var closed bool
+	var p *pool
+	p = newDialingPool(func(context.Context) (net.Conn, error) {
+		p.Close()
+		return &stubConn{close: func() error { closed = true; return nil }}, nil
+	})
+	conn, err := p.Dial(t.Context(), destination{"db", 1})
+	if conn != nil || !errors.Is(err, net.ErrClosed) || !closed {
+		t.Errorf("got %v, %v, closed=%t, want late connection closed and net.ErrClosed", conn, err, closed)
+	}
+}

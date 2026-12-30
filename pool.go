@@ -373,6 +373,7 @@ func (p *pool) run(t *tunnel) {
 	case <-t.ctx.Done():
 		log.Info("closing session")
 	}
+	t.cancel() // stop pending dials before waiting for the forwarder to close
 	p.remove(t)
 	if err := fwd.Close(); err != nil {
 		log.Warn("closing session", "error", err)
@@ -416,7 +417,26 @@ func (t *tunnel) dial(ctx context.Context) (net.Conn, error) {
 	if t.err != nil {
 		return nil, t.err
 	}
-	return t.fwd.Dial(ctx)
+	// Dial may still be waiting for a stream when the session ends.
+	// Cancel just this dial when either the caller or the session is done.
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(t.ctx, cancel)
+	defer stop()
+	conn, err := t.fwd.Dial(dialCtx)
+	if err != nil {
+		return nil, err
+	}
+	// A successful dial can race cancellation, including before the
+	// AfterFunc above has run. Don't hand out a connection in that case.
+	if err = ctx.Err(); err == nil && t.ctx.Err() != nil {
+		err = net.ErrClosed
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // state reports whether the session of t failed to start, or did start but no

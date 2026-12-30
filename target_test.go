@@ -412,3 +412,19 @@ func TestSoleReplacementGetsFullTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateInstancesAcrossPages(t *testing.T) {
+	f := &fakeInstances{instances: []ec2types.Instance{launched("a", 1), launched("a", 1), launched("b", 2)}}
+	s := newSelector(f)
+	var calls []string
+	_, err := s.forward(t.Context(), func(_ context.Context, id string) (forwarder, error) {
+		calls = append(calls, id)
+		if id == "a" {
+			return nil, &ssmtypes.TargetNotConnected{}
+		}
+		return &fakeForwarder{}, nil
+	})
+	if err != nil || !slices.Equal(calls, []string{"a", "b"}) {
+		t.Fatalf("tried %v, %v, want a then b", calls, err)
+	}
+}

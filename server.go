@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bored-engineer/ssmsession"
@@ -74,8 +75,7 @@ func (s *server) accept(ctx context.Context, l net.Listener, handle func(context
 			}
 			return nil
 		}
-		// Such as too many open files, which is no reason to end other connections.
-		if ne := net.Error(nil); errors.As(err, &ne) && !errors.Is(err, net.ErrClosed) {
+		if retryAccept(err) {
 			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
 			s.log.Warn("accepting connection", "error", err, "retry_in", delay)
 			select {
@@ -89,6 +89,18 @@ func (s *server) accept(ctx context.Context, l net.Listener, handle func(context
 		delay = 0
 		wg.Go(func() { handle(ctx, conn) })
 	}
+}
+
+// Accept wraps permanent failures in net.OpError too. Back off only for
+// transient errors and resource pressure, so a failed listener stops its peers.
+func retryAccept(err error) bool {
+	if err == nil || errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Temporary() ||
+		errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM)
 }
 
 func (s *server) serveConn(ctx context.Context, conn net.Conn, web *connListener) {
@@ -149,24 +161,27 @@ func (s *server) tunnel(ctx context.Context, dst destination, client, remote net
 // send. A client that stops sending may either be gone or be waiting for the
 // rest of a response, so the remote side is kept until it is silent.
 func relay(ctx context.Context, client, remote net.Conn) error {
+	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
 	closeBoth := func() {
 		_ = client.Close()
-		_ = remote.Close()
+		closeRemote()
 	}
 	stop := context.AfterFunc(ctx, closeBoth)
 	defer stop()
 
-	src := &lingerReader{conn: remote}
+	src := &lingerReader{conn: remote, close: closeRemote}
 	sent := make(chan struct{})
+	var writeErr error
 	go func() {
 		defer close(sent)
 		var clientErr error
 		// Hide ReadFrom and WriteTo, which would bypass the wrappers.
-		_, _ = io.Copy(struct{ io.Writer }{remote}, errReader{r: client, err: &clientErr})
+		_, err := io.Copy(struct{ io.Writer }{remote}, errReader{r: client, err: &clientErr})
 		if clientErr != nil {
 			closeBoth()
 			return
 		}
+		writeErr = err
 		src.linger()
 	}()
 	_, err := io.Copy(struct{ io.Writer }{client}, src)
@@ -177,6 +192,11 @@ func relay(ctx context.Context, client, remote net.Conn) error {
 	<-sent
 	if ctx.Err() != nil {
 		return nil
+	}
+	// A failed upload can be followed by a clean EOF. Preserve the more
+	// specific connection refusal if either direction reported it.
+	if err == nil || errors.Is(writeErr, ssmsession.ErrConnectionRefused) {
+		return writeErr
 	}
 	return err
 }
@@ -198,43 +218,49 @@ func (r errReader) Read(p []byte) (int, error) {
 // lingerReader reads from conn. After linger is called, it reports EOF once no
 // data has arrived for lingerTimeout.
 type lingerReader struct {
-	conn net.Conn
-	mu   sync.Mutex
-	on   bool
-	end  time.Time
+	conn  net.Conn
+	close func()
+
+	mu      sync.Mutex
+	on      bool
+	reading bool
+	timer   *time.Timer
 }
 
-func (r *lingerReader) setDeadlineLocked() {
-	if d := time.Now().Add(lingerTimeout); d.After(r.end) {
-		r.end = d
-		_ = r.conn.SetReadDeadline(d)
+// Only time pending reads. A slow write to the client doesn't count as
+// silence from the destination. Close unblocks even connections that don't
+// implement read deadlines.
+func (r *lingerReader) armLocked() {
+	if r.timer == nil {
+		r.timer = time.AfterFunc(lingerTimeout, r.close)
+	} else {
+		r.timer.Reset(lingerTimeout)
 	}
 }
 
 func (r *lingerReader) linger() {
 	r.mu.Lock()
 	r.on = true
-	r.setDeadlineLocked() // for a pending Read
+	if r.reading {
+		r.armLocked()
+	}
 	r.mu.Unlock()
 }
 
 func (r *lingerReader) Read(p []byte) (int, error) {
 	r.mu.Lock()
+	r.reading = true
 	if r.on {
-		r.setDeadlineLocked()
+		r.armLocked()
 	}
 	r.mu.Unlock()
 	n, err := r.conn.Read(p)
-	if err != nil {
-		if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
-			r.mu.Lock()
-			on := r.on
-			r.mu.Unlock()
-			if on {
-				err = io.EOF
-			}
-		}
+	r.mu.Lock()
+	r.reading = false
+	if r.timer != nil && !r.timer.Stop() {
+		err = io.EOF // timer fired and closed the connection
 	}
+	r.mu.Unlock()
 	return n, err
 }
 

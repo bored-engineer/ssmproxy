@@ -347,13 +347,22 @@ func (s *selector) running(ctx context.Context) ([]ec2types.Instance, error) {
 		MaxResults: aws.Int32(1000),
 	})
 	var instances []ec2types.Instance
+	seen := make(map[string]bool)
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("looking up instances: %w", err)
 		}
 		for _, r := range page.Reservations {
-			instances = append(instances, r.Instances...)
+			for _, inst := range r.Instances {
+				// Overlapping pages must not create a false alternative or
+				// cause another attempt on the same instance during failover.
+				id := aws.ToString(inst.InstanceId)
+				if id != "" && !seen[id] {
+					seen[id] = true
+					instances = append(instances, inst)
+				}
+			}
 		}
 	}
 	return instances, nil
