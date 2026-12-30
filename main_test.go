@@ -37,6 +37,18 @@ func TestParseOptions(t *testing.T) {
 	}
 }
 
+func TestVersionOption(t *testing.T) {
+	// Needs neither a target nor otherwise valid options.
+	for _, args := range [][]string{{"--version"}, {"--version", "--listen="}} {
+		if o, err := parseOptions(args, io.Discard); err != nil || !o.version {
+			t.Errorf("%q: %+v, %v", args, o, err)
+		}
+	}
+	if buildVersion() == "" {
+		t.Error("empty version")
+	}
+}
+
 func TestOptionErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"--sessions=0", "bastion"}, {"--idle-timeout=-1s", "bastion"},

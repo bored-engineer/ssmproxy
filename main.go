@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +39,7 @@ type options struct {
 	max     int
 	fast    bool
 	verbose bool
+	version bool
 }
 
 func parseOptions(args []string, stderr io.Writer) (options, error) {
@@ -60,6 +62,7 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.IntVar(&o.max, "sessions", 1, "use up to this `number` of sessions per destination, each with its own throughput limit")
 	flags.BoolVar(&o.fast, "fast", false, "disable the 1 MB/s limit on sending to a destination")
 	flags.BoolVarP(&o.verbose, "verbose", "v", false, "log every connection")
+	flags.BoolVar(&o.version, "version", false, "print the version and exit")
 	flags.Usage = func() {
 		fmt.Fprint(stderr, "usage: ssmproxy [flags] <target>...\n\n"+
 			"A target is the ID of an instance, or selects one by VPC, subnet or security group ID,\n"+
@@ -68,6 +71,9 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
+	}
+	if o.version {
+		return o, nil
 	}
 	o.targets = flags.Args()
 	if len(o.targets) == 0 {
@@ -96,6 +102,15 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	return o, nil
 }
 
+// buildVersion is the version of the module, which Go records for go install and
+// for builds of a git checkout.
+func buildVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(devel)"
+}
+
 func main() {
 	o, err := parseOptions(os.Args[1:], os.Stderr)
 	if errors.Is(err, pflag.ErrHelp) {
@@ -104,6 +119,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ssmproxy:", err)
 		os.Exit(2)
+	}
+	if o.version {
+		fmt.Println("ssmproxy", buildVersion())
+		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()

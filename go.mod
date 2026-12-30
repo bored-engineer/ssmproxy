@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ec2 v1.358.2
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.4
 	github.com/aws/smithy-go v1.33.1
-	github.com/bored-engineer/ssmsession v0.1.19
+	github.com/bored-engineer/ssmsession v0.1.28
 	github.com/spf13/pflag v1.1.0
 )
 

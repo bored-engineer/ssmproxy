@@ -9,6 +9,8 @@ ports. Built on
 
 ## Usage
 
+With Go 1.26 or later:
+
 ```bash
 go install github.com/bored-engineer/ssmproxy@latest
 ```
@@ -43,6 +45,7 @@ ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastio
 | `--reason` | | Text recorded in the SSM session history |
 | `--fast` | | Disable the limit of about 1 MB/s on sending to a destination |
 | `-v`, `--verbose` | | Log every connection |
+| `--version` | | Print the version and exit |
 
 ### Targets
 
@@ -190,3 +193,17 @@ the instance itself.
   2 seconds.
 - A session per destination makes this a poor fit for general web browsing.
 - Only TCP is supported: SOCKS5 `BIND` and `UDP ASSOCIATE`, and SOCKS4, are not.
+
+## Development
+
+The tests need no access to AWS:
+
+```bash
+go test -race ./...
+```
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## License
+
+[MIT](LICENSE)

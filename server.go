@@ -98,6 +98,7 @@ func retryAccept(err error) bool {
 		return false
 	}
 	var ne net.Error
+	//lint:ignore SA1019 net/http also uses Temporary to decide whether to retry Accept
 	return errors.As(err, &ne) && ne.Temporary() ||
 		errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
 		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM)
