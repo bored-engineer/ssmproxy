@@ -41,10 +41,12 @@ type options struct {
 func main() {
 	var o options
 	pflag.CommandLine.SortFlags = false
-	pflag.StringVar(&o.listen, "listen", "127.0.0.1:1080", "`address` to serve the HTTP and SOCKS5 proxy on")
+	pflag.StringVar(&o.listen, "listen", "127.0.0.1:1080", "`address` to serve the HTTP and SOCKS5 proxy on, empty to disable")
 	pflag.FuncP("local", "L", "forward a local port to a destination, as `[bind_address:]port:host:hostport`; may be repeated", func(s string) error {
 		f, err := parseForward(s)
-		o.locals = append(o.locals, f)
+		if err == nil {
+			o.locals = append(o.locals, f)
+		}
 		return err
 	})
 	pflag.StringVar(&o.region, "region", "", "AWS `region` of the instance (default from the environment or profile)")
@@ -69,6 +71,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ssmproxy: --sessions must be at least 1")
 		os.Exit(2)
 	}
+	if o.idle < 0 {
+		fmt.Fprintln(os.Stderr, "ssmproxy: --idle-timeout must not be negative")
+		os.Exit(2)
+	}
+	if o.listen == "" && len(o.locals) == 0 {
+		fmt.Fprintln(os.Stderr, "ssmproxy: nothing to listen on: set --listen or --local")
+		os.Exit(2)
+	}
 	o.targets = pflag.Args()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -81,6 +91,9 @@ func main() {
 }
 
 func run(ctx context.Context, o options) error {
+	if o.listen == "" && len(o.locals) == 0 {
+		return errors.New("nothing to listen on: set --listen or --local")
+	}
 	level := slog.LevelInfo
 	if o.verbose {
 		level = slog.LevelDebug
@@ -115,22 +128,27 @@ func run(ctx context.Context, o options) error {
 		return err
 	}
 
-	l, err := listen(o.listen, log)
-	if err != nil {
-		return err
-	}
-	defer l.Close()
-	locals := make(map[net.Listener]destination)
-	for _, f := range o.locals {
-		l, err := listen(f.listen, log)
+	var l net.Listener
+	if o.listen != "" {
+		l, err = listen(o.listen, log)
 		if err != nil {
 			return err
 		}
 		defer l.Close()
-		locals[l] = f.dst
-		log.Info("forwarding", "address", l.Addr().String(), "destination", f.dst.String())
 	}
-	log.Info("listening", "http", "http://"+l.Addr().String(), "socks", "socks5h://"+l.Addr().String(), "target", target)
+	locals := make(map[net.Listener]destination)
+	for _, f := range o.locals {
+		fl, err := listen(f.listen, log)
+		if err != nil {
+			return err
+		}
+		defer fl.Close()
+		locals[fl] = f.dst
+		log.Info("forwarding", "address", fl.Addr().String(), "destination", f.dst.String(), "target", target)
+	}
+	if l != nil {
+		log.Info("listening", "http", "http://"+l.Addr().String(), "socks", "socks5h://"+l.Addr().String(), "target", target)
+	}
 	return serve(ctx, l, locals, cfg, sel, o, log)
 }
 
@@ -173,16 +191,22 @@ func serve(ctx context.Context, l net.Listener, locals map[net.Listener]destinat
 	p.max = o.max
 	defer p.Close()
 
-	s := &server{dial: p.Dial, log: log}
+	s := &server{dial: p.Dial, idle: o.idle, log: log}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error)
-	go func() { errc <- s.Serve(ctx, l) }()
-	for l, dst := range locals {
-		go func() { errc <- s.Forward(ctx, l, dst) }()
+	count := len(locals)
+	if l != nil {
+		count++
+	}
+	errc := make(chan error, count)
+	if l != nil {
+		go func() { errc <- s.Serve(ctx, l) }()
+	}
+	for fl, dst := range locals {
+		go func() { errc <- s.Forward(ctx, fl, dst) }()
 	}
 	var err error
-	for range 1 + len(locals) {
+	for range count {
 		err = errors.Join(err, <-errc)
 		cancel() // if one fails, stop the others
 	}

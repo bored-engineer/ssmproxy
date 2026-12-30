@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bored-engineer/ssmsession"
 )
 
 // fakeForwarder dials directly instead of through SSM.
@@ -174,9 +177,11 @@ func TestProxy(t *testing.T) {
 				for range 3 {
 					req, _ := http.NewRequest("POST", origin.URL+"/a%2Fb?q=1;2", strings.NewReader(body))
 					req.Header.Set("Proxy-Connection", "keep-alive")
+					req.Header.Set("Proxy-Authorization", "Basic dXNlcjpwYXNz")
 					req.Header.Set("X-Forwarded-For", "192.0.2.1")
 					if scheme != "http" || origin == secure {
 						req.Header.Del("Proxy-Connection") // not a proxy header end to end
+						req.Header.Del("Proxy-Authorization")
 					}
 					resp, err := client.Do(req)
 					if err != nil {
@@ -235,10 +240,17 @@ func TestRejectedRequests(t *testing.T) {
 	ssm := &fakeSSM{}
 	addr := startProxy(t, ssm)
 	for name, req := range map[string]string{
-		"origin form":     "GET / HTTP/1.1\r\nHost: rebound.example\r\n\r\n",
-		"https URL":       "GET https://db.internal/ HTTP/1.1\r\nHost: db.internal\r\n\r\n",
-		"SSM parameter":   "CONNECT {{ssm:secret}}:443 HTTP/1.1\r\nHost: x\r\n\r\n",
-		"CONNECT no port": "CONNECT db.internal HTTP/1.1\r\nHost: db.internal\r\n\r\n",
+		"origin form":                    "GET / HTTP/1.1\r\nHost: rebound.example\r\n\r\n",
+		"origin form CONNECT":            "CONNECT /path HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+		"CONNECT userinfo":               "CONNECT user:pass@db.internal:443 HTTP/1.1\r\nHost: db.internal:443\r\n\r\n",
+		"CONNECT query":                  "CONNECT db.internal:443?q=1 HTTP/1.1\r\nHost: db.internal:443\r\n\r\n",
+		"https URL":                      "GET https://db.internal/ HTTP/1.1\r\nHost: db.internal\r\n\r\n",
+		"plain HTTP SSM parameter":       "GET http://{{ssm:secret}}/ HTTP/1.1\r\nHost: x\r\n\r\n",
+		"plain HTTP invalid port":        "GET http://db.internal:0/ HTTP/1.1\r\nHost: db.internal:0\r\n\r\n",
+		"plain HTTP bracketed host":      "GET http://[db.internal]/ HTTP/1.1\r\nHost: [db.internal]\r\n\r\n",
+		"plain HTTP bracketed host port": "GET http://[db.internal]:80/ HTTP/1.1\r\nHost: [db.internal]:80\r\n\r\n",
+		"SSM parameter":                  "CONNECT {{ssm:secret}}:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"CONNECT no port":                "CONNECT db.internal HTTP/1.1\r\nHost: db.internal\r\n\r\n",
 	} {
 		conn := dialTCP(t, addr)
 		io.WriteString(conn, req)
@@ -249,6 +261,7 @@ func TestRejectedRequests(t *testing.T) {
 	}
 	for name, tc := range map[string]struct{ req, want string }{
 		"no acceptable method": {"\x05\x01\x02", "\x05\xff"},
+		"zero methods":         {"\x05\x00", "\x05\xff"},
 		"BIND":                 {"\x05\x01\x00\x05\x02\x00\x01\x0a\x00\x00\x01\x00\x50", "\x05\x00\x05\x07"},
 		"address type":         {"\x05\x01\x00\x05\x01\x00\x09", "\x05\x00\x05\x08"},
 		"SSM parameter":        {"\x05\x01\x00\x05\x01\x00\x03\x07{{ssm:a\x00\x50", "\x05\x00\x05\x01"},
@@ -259,6 +272,16 @@ func TestRejectedRequests(t *testing.T) {
 		if _, err := io.ReadFull(conn, got); err != nil || string(got) != tc.want {
 			t.Errorf("%s: got %x, %v, want %x", name, got, err, tc.want)
 		}
+	}
+	// Invalid request version after method negotiation closes without replying.
+	conn := dialTCP(t, addr)
+	io.WriteString(conn, "\x05\x01\x00\x04\x01\x00\x01\x0a\x00\x00\x01\x00\x50")
+	reply := make([]byte, 3)
+	if _, err := io.ReadFull(conn, reply[:2]); err != nil || string(reply[:2]) != "\x05\x00" {
+		t.Errorf("bad request version negotiation: got %x, %v", reply[:2], err)
+	}
+	if n, err := conn.Read(reply); err != io.EOF || n != 0 {
+		t.Errorf("bad request version: got %d bytes, %v, want EOF", n, err)
 	}
 	if n := len(ssm.started()); n != 0 {
 		t.Errorf("%d sessions were started", n)
@@ -422,11 +445,105 @@ func TestPool(t *testing.T) {
 		go func() { _, err := p.Dial(t.Context(), dst); errc <- err }()
 		eventually(t, "the session to start", func() bool { p.mu.Lock(); defer p.mu.Unlock(); return len(p.tunnels) == 1 })
 		p.Close()
-		if err := <-errc; err == nil {
-			t.Error("Dial succeeded")
+		if err := <-errc; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("got %v, want net.ErrClosed", err)
 		}
 		if _, err := p.Dial(t.Context(), dst); !errors.Is(err, net.ErrClosed) {
 			t.Errorf("got %v after Close", err)
+		}
+	})
+
+	t.Run("stale idle timer does not close reused session", func(t *testing.T) {
+		ssm := &fakeSSM{}
+		p := newPool(ssm.forward, 10*time.Millisecond, log)
+		defer p.Close()
+		conn, err := p.Dial(t.Context(), dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.mu.Lock()
+		tun := p.tunnels[dst][0]
+		p.mu.Unlock()
+		conn.Close() // arms timer1 (10ms)
+
+		// Hold p.mu until timer1 fires and its callback blocks on p.mu.
+		p.mu.Lock()
+		time.Sleep(25 * time.Millisecond)
+		tun.use()
+		tun.active--
+		tun.timer = time.AfterFunc(time.Hour, func() {})
+		p.mu.Unlock()
+
+		time.Sleep(20 * time.Millisecond)
+		if ssm.started()[0].closed.Load() {
+			t.Fatal("stale idle timer closed reused session")
+		}
+		p.mu.Lock()
+		remaining := len(p.tunnels[dst])
+		p.mu.Unlock()
+		if remaining != 1 {
+			t.Fatalf("tunnels = %d, want 1", remaining)
+		}
+	})
+
+	t.Run("idle timer is stopped when tunnel is removed", func(t *testing.T) {
+		ssm := &fakeSSM{}
+		p := newPool(ssm.forward, time.Hour, log)
+		defer p.Close()
+		conn, err := p.Dial(t.Context(), dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.mu.Lock()
+		tun := p.tunnels[dst][0]
+		p.mu.Unlock()
+		conn.Close()
+		p.mu.Lock()
+		armed := tun.timer != nil
+		p.mu.Unlock()
+		if !armed {
+			t.Fatal("expected idle timer to be armed")
+		}
+		ssm.started()[0].end()
+		eventually(t, "the ended session to be removed", func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return len(p.tunnels) == 0
+		})
+		p.mu.Lock()
+		stopped := tun.timer == nil
+		p.mu.Unlock()
+		if !stopped {
+			t.Error("idle timer was not stopped when tunnel was removed")
+		}
+	})
+
+	t.Run("acquireReady excludes specified tunnel", func(t *testing.T) {
+		ssm := &fakeSSM{}
+		p := newPool(ssm.forward, 0, log)
+		p.max = 2
+		defer p.Close()
+		c1, err := p.Dial(t.Context(), dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c1.Close()
+		c2, err := p.Dial(t.Context(), dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+		p.mu.Lock()
+		t1, t2 := p.tunnels[dst][0], p.tunnels[dst][1]
+		p.mu.Unlock()
+		c1.Close() // t1 has 0 active, t2 has 1 active
+		if got := p.acquireReady(dst, t1); got != t2 {
+			t.Fatalf("acquireReady(dst, t1) = %v, want t2", got)
+		}
+		p.release(t2)
+		p.remove(t2)
+		if got := p.acquireReady(dst, t1); got != nil {
+			t.Fatalf("acquireReady(dst, t1) = %v, want nil", got)
 		}
 	})
 }
@@ -440,6 +557,7 @@ func TestPoolMultipleSessions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { conn.Close() })
 		return conn
 	}
 	// active returns the number of connections of each session, oldest first.
@@ -655,9 +773,261 @@ func TestPoolMultipleSessions(t *testing.T) {
 	})
 }
 
+func TestServeShutdownRace(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer origin.Close()
+	originAddr := strings.TrimPrefix(origin.URL, "http://")
+
+	for range 10 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		ssm := &fakeSSM{delay: 5 * time.Millisecond}
+		log := slog.New(slog.DiscardHandler)
+		p := newPool(ssm.forward, time.Minute, log)
+		ctx, cancel := context.WithCancel(context.Background())
+		finished := make(chan error, 1)
+		go func() {
+			finished <- (&server{dial: p.Dial, idle: time.Minute, log: log}).Serve(ctx, l)
+		}()
+
+		var reqWG sync.WaitGroup
+		for range 8 {
+			reqWG.Go(func() {
+				conn, err := net.DialTimeout("tcp", addr, time.Second)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.WriteString(conn, "CONNECT "+originAddr+" HTTP/1.1\r\nHost: "+originAddr+"\r\n\r\n")
+				_, _ = io.Copy(io.Discard, conn)
+			})
+			reqWG.Go(func() {
+				conn, err := net.DialTimeout("tcp", addr, time.Second)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.WriteString(conn, "GET "+origin.URL+"/ HTTP/1.1\r\nHost: "+originAddr+"\r\n\r\n")
+				_, _ = io.Copy(io.Discard, conn)
+			})
+		}
+		time.Sleep(3 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Fatalf("Serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Serve did not return")
+		}
+		reqWG.Wait()
+		p.Close()
+	}
+}
+
+// An upgraded connection that only the destination has closed must not prevent
+// the proxy from stopping.
+func TestUpgradeShutdown(t *testing.T) {
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	go func() {
+		conn, err := origin.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = http.ReadRequest(bufio.NewReader(conn))
+		io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nhello")
+	}()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	p := newPool((&fakeSSM{}).forward, 0, log)
+	defer p.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- (&server{dial: p.Dial, log: log}).Serve(ctx, l) }()
+	conn := dialTCP(t, l.Addr().String())
+	io.WriteString(conn, "GET http://"+origin.Addr().String()+"/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+	r := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("got %v, %v", resp, err)
+	}
+	if got, err := io.ReadAll(r); err != nil || string(got) != "hello" {
+		t.Errorf("got %q, %v", got, err)
+	}
+	cancel() // while conn is still open
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Serve did not return")
+	}
+}
+
+type rwPair struct {
+	r io.Reader
+	w bytes.Buffer
+}
+
+func (p *rwPair) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *rwPair) Write(b []byte) (int, error) { return p.w.Write(b) }
+
+func TestSOCKSHandshake(t *testing.T) {
+	t.Run("IPv6", func(t *testing.T) {
+		in := "\x05\x01\x00" + "\x05\x01\x00\x04" +
+			"\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01" +
+			"\x01\xbb" + "hello"
+		rw := &rwPair{r: strings.NewReader(in)}
+		dst, err := socksHandshake(rw)
+		if err != nil || dst.String() != "[fd00::1]:443" {
+			t.Fatalf("got %s, %v, want [fd00::1]:443", dst, err)
+		}
+		rest, err := io.ReadAll(rw.r)
+		if err != nil || string(rest) != "hello" {
+			t.Fatalf("pipelined bytes = %q, %v, want hello", rest, err)
+		}
+	})
+
+	t.Run("IPv4-mapped IPv6", func(t *testing.T) {
+		in := "\x05\x01\x00" + "\x05\x01\x00\x04" +
+			"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x0a\x00\x00\x01" +
+			"\x00\x50"
+		rw := &rwPair{r: strings.NewReader(in)}
+		dst, err := socksHandshake(rw)
+		if err != nil || dst.String() != "10.0.0.1:80" {
+			t.Fatalf("got %s, %v, want 10.0.0.1:80", dst, err)
+		}
+	})
+
+	t.Run("invalid initial version", func(t *testing.T) {
+		rw := &rwPair{r: strings.NewReader("\x04\x01\x00")}
+		if _, err := socksHandshake(rw); err == nil || !strings.Contains(err.Error(), "unexpected version 4") {
+			t.Fatalf("got %v, want unexpected version 4", err)
+		}
+	})
+}
+
+type stubConn struct {
+	net.Conn
+	read  func([]byte) (int, error)
+	write func([]byte) (int, error)
+	close func() error
+}
+
+func (c *stubConn) Read(p []byte) (int, error) { return c.read(p) }
+func (c *stubConn) Write(p []byte) (int, error) {
+	if c.write != nil {
+		return c.write(p)
+	}
+	return len(p), nil
+}
+func (c *stubConn) Close() error {
+	if c.close != nil {
+		return c.close()
+	}
+	return nil
+}
+func (c *stubConn) SetReadDeadline(time.Time) error { return nil }
+
+func TestRelayClientError(t *testing.T) {
+	t.Run("client read error closes without lingering", func(t *testing.T) {
+		closed := make(chan struct{})
+		closeOnce := sync.OnceFunc(func() { close(closed) })
+		client := &stubConn{
+			read: func([]byte) (int, error) { return 0, errors.New("connection reset by peer") },
+		}
+		remote := &stubConn{
+			read: func([]byte) (int, error) {
+				<-closed
+				return 0, io.EOF
+			},
+			close: func() error {
+				closeOnce()
+				return nil
+			},
+		}
+		start := time.Now()
+		err := relay(t.Context(), client, remote)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Errorf("got unexpected error %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Errorf("relay lingered for %v on client read error", elapsed)
+		}
+	})
+
+	t.Run("remote write error still surfaces ErrConnectionRefused", func(t *testing.T) {
+		var readOnce atomic.Bool
+		var writeCalled atomic.Bool
+		client := &stubConn{
+			read: func(b []byte) (int, error) {
+				if readOnce.CompareAndSwap(false, true) {
+					return copy(b, "hello"), nil
+				}
+				return 0, io.EOF
+			},
+		}
+		remote := &stubConn{
+			read: func([]byte) (int, error) {
+				time.Sleep(10 * time.Millisecond)
+				return 0, ssmsession.ErrConnectionRefused
+			},
+			write: func([]byte) (int, error) {
+				writeCalled.Store(true)
+				return 0, errors.New("broken pipe")
+			},
+		}
+		if err := relay(t.Context(), client, remote); !errors.Is(err, ssmsession.ErrConnectionRefused) {
+			t.Errorf("got %v, want ErrConnectionRefused", err)
+		}
+		if !writeCalled.Load() {
+			t.Error("expected remote.Write to be called")
+		}
+	})
+}
+
+func TestParseHTTPHost(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"db.internal", "db.internal:80"},
+		{"db.internal:", "db.internal:80"},
+		{"db.internal:8080", "db.internal:8080"},
+		{"[fd00::1]", "[fd00::1]:80"},
+		{"[fd00::1]:8080", "[fd00::1]:8080"},
+		{"[db.internal]", ""},
+		{"[db.internal]:80", ""},
+		{"[10.0.0.1]", ""},
+		{"[fe80::1%eth0]", ""},
+	} {
+		dst, err := parseHTTPHost(tc.in)
+		if got := dst.String(); (err == nil) != (tc.want != "") || err == nil && got != tc.want {
+			t.Errorf("parseHTTPHost(%q): got %q, %v, want %q", tc.in, got, err, tc.want)
+		}
+	}
+}
+
 func TestParseDestination(t *testing.T) {
 	for _, tc := range []struct{ host, port, want string }{
 		{"DB.internal", "5432", "db.internal:5432"},
+		{"DB.internal.", "80", "db.internal:80"},
+		{"localhost.", "80", "localhost:80"},
 		{"10.0.0.1", "80", "10.0.0.1:80"},
 		{"::ffff:10.0.0.1", "80", "10.0.0.1:80"},
 		{"fd00::1", "80", "[fd00::1]:80"},
@@ -665,6 +1035,13 @@ func TestParseDestination(t *testing.T) {
 		{"::1", "80", "localhost:80"},
 		{"localhost", "80", "localhost:80"},
 		{"", "80", ""},
+		{".", "80", ""},
+		{"..", "80", ""},
+		{"a..b", "80", ""},
+		{".a", "80", ""},
+		{"a-", "80", ""},
+		{"a.-b", "80", ""},
+		{strings.Repeat("a", 64), "80", ""},
 		{"a b", "80", ""},
 		{"-a", "80", ""},
 		{"{{ssm:a}}", "80", ""},

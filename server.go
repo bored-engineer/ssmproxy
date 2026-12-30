@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bored-engineer/ssmsession"
@@ -19,7 +18,7 @@ const (
 	// handshakeTimeout bounds how long clients may take to send their request.
 	handshakeTimeout = 30 * time.Second
 	// dialTimeout bounds establishing a connection, including its session.
-	dialTimeout = 45 * time.Second
+	dialTimeout = 60 * time.Second
 	// lingerTimeout is how long a destination may stay silent after the client
 	// stopped sending, see relay.
 	lingerTimeout = 2 * time.Second
@@ -29,6 +28,7 @@ const (
 // told apart by the first byte sent by the client.
 type server struct {
 	dial func(context.Context, destination) (net.Conn, error)
+	idle time.Duration
 	log  *slog.Logger
 }
 
@@ -36,7 +36,6 @@ type server struct {
 // returns after all connections are closed.
 func (s *server) Serve(ctx context.Context, l net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	handler := s.httpHandler()
 	defer handler.close()
@@ -44,6 +43,7 @@ func (s *server) Serve(ctx context.Context, l net.Listener) error {
 	srv := &http.Server{
 		Handler:           handler,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext:       func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, clientKey{}, c) },
 		ReadHeaderTimeout: handshakeTimeout,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
@@ -160,8 +160,13 @@ func relay(ctx context.Context, client, remote net.Conn) error {
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
+		var clientErr error
 		// Hide ReadFrom and WriteTo, which would bypass the wrappers.
-		_, _ = io.Copy(struct{ io.Writer }{remote}, struct{ io.Reader }{client})
+		_, _ = io.Copy(struct{ io.Writer }{remote}, errReader{r: client, err: &clientErr})
+		if clientErr != nil {
+			closeBoth()
+			return
+		}
 		src.linger()
 	}()
 	_, err := io.Copy(struct{ io.Writer }{client}, src)
@@ -176,25 +181,59 @@ func relay(ctx context.Context, client, remote net.Conn) error {
 	return err
 }
 
+// errReader records the first non-EOF read error from r.
+type errReader struct {
+	r   io.Reader
+	err *error
+}
+
+func (r errReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && err != io.EOF && *r.err == nil {
+		*r.err = err
+	}
+	return n, err
+}
+
 // lingerReader reads from conn. After linger is called, it reports EOF once no
 // data has arrived for lingerTimeout.
 type lingerReader struct {
-	conn      net.Conn
-	lingering atomic.Bool
+	conn net.Conn
+	mu   sync.Mutex
+	on   bool
+	end  time.Time
+}
+
+func (r *lingerReader) setDeadlineLocked() {
+	if d := time.Now().Add(lingerTimeout); d.After(r.end) {
+		r.end = d
+		_ = r.conn.SetReadDeadline(d)
+	}
 }
 
 func (r *lingerReader) linger() {
-	r.lingering.Store(true)
-	_ = r.conn.SetReadDeadline(time.Now().Add(lingerTimeout)) // for a pending Read
+	r.mu.Lock()
+	r.on = true
+	r.setDeadlineLocked() // for a pending Read
+	r.mu.Unlock()
 }
 
 func (r *lingerReader) Read(p []byte) (int, error) {
-	if r.lingering.Load() {
-		_ = r.conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+	r.mu.Lock()
+	if r.on {
+		r.setDeadlineLocked()
 	}
+	r.mu.Unlock()
 	n, err := r.conn.Read(p)
-	if ne := net.Error(nil); r.lingering.Load() && errors.As(err, &ne) && ne.Timeout() {
-		err = io.EOF
+	if err != nil {
+		if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+			r.mu.Lock()
+			on := r.on
+			r.mu.Unlock()
+			if on {
+				err = io.EOF
+			}
+		}
 	}
 	return n, err
 }

@@ -30,6 +30,7 @@ func TestParseTargets(t *testing.T) {
 		{instance, instance, ""},
 		{"mi-0123456789abcdef0", "mi-0123456789abcdef0", ""},
 		{"ecs:cluster_task_runtime", "ecs:cluster_task_runtime", ""},
+		{"ecs:", "", ""},
 		{vpc, "", "vpc-id=" + vpc},
 		{"subnet-01234567", "", "subnet-id=subnet-01234567"},
 		{"sg-01234567", "", "instance.group-id=sg-01234567"},
@@ -203,7 +204,8 @@ func TestSelectorForward(t *testing.T) {
 	})
 
 	t.Run("all unreachable", func(t *testing.T) {
-		s := newSelector(abc())
+		f := abc()
+		s := newSelector(f)
 		start, calls := starter(map[string]error{"a": gone, "b": gone, "c": gone})
 		_, err := s.forward(t.Context(), start)
 		if e := (*ssmtypes.TargetNotConnected)(nil); !errors.As(err, &e) {
@@ -211,6 +213,107 @@ func TestSelectorForward(t *testing.T) {
 		}
 		if want := []string{"a", "b", "c"}; !slices.Equal(*calls, want) {
 			t.Errorf("tried %v, want %v", *calls, want)
+		}
+		if f.ec2Calls != 1 {
+			t.Errorf("ec2Calls = %d, want 1", f.ec2Calls)
+		}
+		if s.current != "" {
+			t.Errorf("s.current = %q, want empty", s.current)
+		}
+		// A new healthy instance is picked immediately without retrying a.
+		f.instances = append(f.instances, launched("d", 4))
+		if _, err := s.forward(t.Context(), start); err != nil {
+			t.Fatalf("expected recovery on d, got %v", err)
+		}
+		if want := []string{"a", "b", "c", "d"}; !slices.Equal(*calls, want) {
+			t.Errorf("tried %v, want %v", *calls, want)
+		}
+	})
+
+	t.Run("single dial fails over when first instance hangs", func(t *testing.T) {
+		orig := attemptTimeout
+		attemptTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { attemptTimeout = orig })
+		s := newSelector(abc())
+		var calls []string
+		fwd, err := s.forward(t.Context(), func(ctx context.Context, id string) (forwarder, error) {
+			calls = append(calls, id)
+			if id == "a" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &fakeForwarder{}, nil
+		})
+		if err != nil || fwd == nil {
+			t.Fatalf("got %v, %v, want success on b", fwd, err)
+		}
+		if want := []string{"a", "b"}; !slices.Equal(calls, want) {
+			t.Errorf("tried %v, want %v", calls, want)
+		}
+		if s.current != "b" {
+			t.Errorf("s.current = %q, want b", s.current)
+		}
+	})
+
+	t.Run("single instance is not clamped by attemptTimeout", func(t *testing.T) {
+		orig := attemptTimeout
+		attemptTimeout = 10 * time.Millisecond
+		t.Cleanup(func() { attemptTimeout = orig })
+		s := newSelector(&fakeInstances{instances: []ec2types.Instance{launched("a", 1)}})
+		start := func(ctx context.Context, id string) (forwarder, error) {
+			select {
+			case <-time.After(30 * time.Millisecond):
+				return &fakeForwarder{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		// Initial discovery path (s.current == "").
+		if _, err := s.forward(t.Context(), start); err != nil {
+			t.Fatalf("initial forward failed: %v", err)
+		}
+		// Subsequent call with s.current == "a".
+		if _, err := s.forward(t.Context(), start); err != nil {
+			t.Fatalf("subsequent forward failed: %v", err)
+		}
+	})
+
+	t.Run("alternatives in later batches", func(t *testing.T) {
+		orig := attemptTimeout
+		attemptTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { attemptTimeout = orig })
+		slow := func(ctx context.Context, id string) (forwarder, error) {
+			delay := time.Duration(0)
+			if id == "a" {
+				delay = 60 * time.Millisecond
+			}
+			select {
+			case <-time.After(delay):
+				return &fakeForwarder{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		instances := []ec2types.Instance{launched("a", 1)}
+		for n := range 70 {
+			instances = append(instances, launched(fmt.Sprintf("unmanaged%d", n), 2))
+		}
+		// None of them is usable, so there is no reason to give up on a.
+		for _, selected := range []bool{false, true} {
+			s := newSelector(&fakeInstances{instances: instances})
+			if selected {
+				if _, err := s.target(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.forward(t.Context(), slow); err != nil || s.current != "a" {
+				t.Errorf("selected %t: got %q, %v, want a", selected, s.current, err)
+			}
+		}
+		// Unlike here.
+		s := newSelector(&fakeInstances{instances: append(slices.Clone(instances), launched("z", 3))})
+		if _, err := s.forward(t.Context(), slow); err != nil || s.current != "z" {
+			t.Errorf("got %q, %v, want z", s.current, err)
 		}
 	})
 
@@ -264,4 +367,24 @@ func TestSelectorForward(t *testing.T) {
 			t.Errorf("tried %v, want %v", *calls, want)
 		}
 	})
+}
+
+func TestSupportedAgent(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    bool
+	}{
+		{"", false},
+		{"3.1.1260.0", false},
+		{"3.1.1374", true},
+		{"3.1.1374.0", true},
+		{"3.2", true},
+		{"4", true},
+		{"3.1.1374.-1", false},
+		{"3.1.1374.0-rc1", false},
+	} {
+		if got := supportedAgent(tc.version); got != tc.want {
+			t.Errorf("supportedAgent(%q) = %v, want %v", tc.version, got, tc.want)
+		}
+	}
 }

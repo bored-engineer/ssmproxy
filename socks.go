@@ -76,6 +76,9 @@ func socksHandshake(rw io.ReadWriter) (destination, error) {
 	if _, err := io.ReadFull(rw, hello[:]); err != nil {
 		return none, err
 	}
+	if hello[0] != socksVersion {
+		return none, fmt.Errorf("unexpected version %d", hello[0])
+	}
 	methods := make([]byte, hello[1])
 	if _, err := io.ReadFull(rw, methods); err != nil {
 		return none, err

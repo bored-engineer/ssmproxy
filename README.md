@@ -35,7 +35,7 @@ ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastio
 
 | Flag | Default | |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:1080` | Address to serve the proxy on |
+| `--listen` | `127.0.0.1:1080` | Address to serve the proxy on, empty to disable (when using `-L`) |
 | `-L`, `--local` | | Forward a local port, as `[bind_address:]port:host:hostport`. Binds to `127.0.0.1` by default, `*` is all interfaces |
 | `--profile`, `--region` | from the environment | AWS configuration |
 | `--idle-timeout` | `5m` | Close a session after this long without connections, `0` to disable |

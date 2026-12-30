@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 func TestParseForward(t *testing.T) {
@@ -119,8 +121,43 @@ func TestForwardStartFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	go (&server{dial: p.Dial, log: log}).Forward(ctx, l, destination{"db", 1})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- (&server{dial: p.Dial, log: log}).Forward(ctx, l, destination{"db", 1})
+	}()
 	if _, err := dialTCP(t, l.Addr().String()).Read(make([]byte, 1)); err != io.EOF {
 		t.Errorf("got %v, want the connection to be closed", err)
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Forward did not return")
+	}
+}
+
+func TestServeWithoutProxy(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	locals := map[net.Listener]destination{l: {"db.internal", 5432}}
+	log := slog.New(slog.DiscardHandler)
+	finished := make(chan error, 1)
+	go func() {
+		finished <- serve(ctx, nil, locals, aws.Config{}, &selector{current: "i-1"}, options{max: 1}, log)
+	}()
+	cancel()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
 	}
 }

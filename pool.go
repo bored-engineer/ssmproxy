@@ -54,7 +54,7 @@ func parseDestination(host, port string) (destination, error) {
 	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
 		host = addr.Unmap().String()
 	} else if validHostname(host) {
-		host = strings.ToLower(host)
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
 	} else {
 		return destination{}, fmt.Errorf("%w: host %q", errInvalidDestination, host)
 	}
@@ -66,14 +66,20 @@ func parseDestination(host, port string) (destination, error) {
 }
 
 func validHostname(host string) bool {
-	if host == "" || len(host) > 253 || host[0] == '-' {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
 		return false
 	}
-	for _, c := range []byte(host) {
-		switch {
-		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '.', c == '-', c == '_':
-		default:
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
+		}
+		for _, c := range []byte(label) {
+			switch {
+			case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '-', c == '_':
+			default:
+				return false
+			}
 		}
 	}
 	return true
@@ -161,7 +167,7 @@ func (p *pool) Dial(ctx context.Context, dst destination) (net.Conn, error) {
 			p.log.Warn("using another session, as one could not be started", "destination", dst.String(), "error", startErr)
 		}
 		if !t.wait(ctx, p.share) {
-			if other := p.acquireReady(dst); other != nil {
+			if other := p.acquireReady(dst, t); other != nil {
 				p.log.Warn("using another session", "destination", dst.String(), "error", errSlowStart)
 				p.release(t)
 				t = other
@@ -179,6 +185,8 @@ func (p *pool) Dial(ctx context.Context, dst destination) (net.Conn, error) {
 		switch {
 		case ctx.Err() != nil:
 			return nil, err
+		case p.ctx.Err() != nil:
+			return nil, net.ErrClosed
 		case failed && failures+1 < p.max:
 			// Better to share one of the other sessions, if there are any.
 			failures++
@@ -231,13 +239,13 @@ func (p *pool) acquire(dst destination, start bool) (*tunnel, error) {
 }
 
 // acquireReady returns the session of dst with the fewest connections of those
-// that have started, or nil if there is none.
-func (p *pool) acquireReady(dst destination) *tunnel {
+// that have started, excluding exclude, or nil if there is none.
+func (p *pool) acquireReady(dst destination, exclude *tunnel) *tunnel {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var t *tunnel
 	for _, other := range p.tunnels[dst] {
-		if other.usable() && (t == nil || other.active < t.active) {
+		if other != exclude && other.usable() && (t == nil || other.active < t.active) {
 			t = other
 		}
 	}
@@ -263,14 +271,16 @@ func (p *pool) release(t *tunnel) {
 	if t.active > 0 || p.idle <= 0 || !slices.Contains(p.tunnels[t.dst], t) {
 		return
 	}
-	t.timer = time.AfterFunc(p.idle, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(p.idle, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if t.active == 0 {
+		if t.timer == timer && t.active == 0 {
 			p.removeLocked(t)
 			t.cancel()
 		}
 	})
+	t.timer = timer
 }
 
 // remove prevents t from being used by any further Dial.
@@ -281,6 +291,10 @@ func (p *pool) remove(t *tunnel) {
 }
 
 func (p *pool) removeLocked(t *tunnel) {
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
 	tunnels := p.tunnels[t.dst]
 	i := slices.Index(tunnels, t)
 	if i < 0 {

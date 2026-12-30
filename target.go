@@ -28,6 +28,10 @@ var minAgentVersion = []int{3, 1, 1374, 0}
 // largest page it returns.
 const ssmBatch = 50
 
+// attemptTimeout bounds a single instance StartSession attempt when failover is
+// enabled, so a hung instance fails over before startTimeout expires.
+var attemptTimeout = 15 * time.Second
+
 var (
 	resourceID = regexp.MustCompile(`^(i|vpc|subnet|sg)-(?:[0-9a-f]{8}|[0-9a-f]{17})$`)
 	hybridID   = regexp.MustCompile(`^mi-[0-9a-f]{17}$`)
@@ -38,6 +42,11 @@ var (
 // become filters, of which AWS requires all to match, but only one of the values
 // of each.
 func parseTargets(args []string) (id string, filters []ec2types.Filter, err error) {
+	for _, arg := range args {
+		if arg == "ecs:" {
+			return "", nil, fmt.Errorf("invalid target %q", arg)
+		}
+	}
 	if len(args) == 1 {
 		m := resourceID.FindStringSubmatch(args[0])
 		if m != nil && m[1] == "i" || isOpaqueTarget(args[0]) {
@@ -115,8 +124,19 @@ type selector struct {
 	filters []ec2types.Filter // nil if current is fixed
 	log     *slog.Logger
 
-	current string
-	failed  map[string]time.Time // when instances were last found unreachable
+	current         string
+	hasAlternatives bool
+	failedSeq       uint64
+	failed          map[string]uint64 // monotonic order in which instances were last found unreachable
+}
+
+func (s *selector) markFailed(id string) {
+	if s.failed == nil {
+		s.failed = map[string]uint64{}
+	}
+	s.failedSeq++
+	s.failed[id] = s.failedSeq
+	s.current = ""
 }
 
 // forward calls start with the target, and with another if that can't be
@@ -125,18 +145,53 @@ func (s *selector) forward(ctx context.Context, start func(ctx context.Context, 
 	if s.filters == nil {
 		return start(ctx, s.current)
 	}
-	var tried []string
+	tryInstance := func(id string, bounded bool) (forwarder, error) {
+		if !bounded {
+			return start(ctx, id)
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+		return start(attemptCtx, id)
+	}
+	var failed string
 	var startErr error
+	if s.current != "" {
+		failed = s.current
+		fwd, err := tryInstance(failed, s.hasAlternatives)
+		if err == nil {
+			return fwd, nil
+		}
+		startErr = fmt.Errorf("instance %s: %w", failed, err)
+		if !unreachable(err) {
+			return nil, startErr
+		}
+		s.log.Warn("the instance can't be reached", "instance", failed, "error", err)
+		s.markFailed(failed)
+		if ctx.Err() != nil {
+			return nil, startErr // the next session uses another instance
+		}
+	}
+	c, err := s.candidates(ctx, failed)
+	if err != nil {
+		return nil, errors.Join(startErr, err)
+	}
 	for {
-		id, err := s.target(ctx)
+		inst, more, err := c.next(ctx)
 		if err != nil {
 			return nil, errors.Join(startErr, err)
 		}
-		if slices.Contains(tried, id) {
+		if inst == nil {
+			if startErr == nil {
+				startErr = c.noneUsable()
+			}
 			return nil, startErr
 		}
-		fwd, err := start(ctx, id)
+		id := aws.ToString(inst.InstanceId)
+		fwd, err := tryInstance(id, more)
 		if err == nil {
+			s.current = id
+			s.hasAlternatives = more || startErr != nil
+			s.logSelected(*inst, c.matching)
 			return fwd, nil
 		}
 		startErr = fmt.Errorf("instance %s: %w", id, err)
@@ -144,12 +199,7 @@ func (s *selector) forward(ctx context.Context, start func(ctx context.Context, 
 			return nil, startErr
 		}
 		s.log.Warn("the instance can't be reached", "instance", id, "error", err)
-		tried = append(tried, id)
-		if s.failed == nil {
-			s.failed = map[string]time.Time{}
-		}
-		s.failed[id] = time.Now()
-		s.current = ""
+		s.markFailed(id)
 		if ctx.Err() != nil {
 			return nil, startErr // the next session uses another instance
 		}
@@ -174,33 +224,99 @@ func (s *selector) target(ctx context.Context) (string, error) {
 	if s.current != "" {
 		return s.current, nil
 	}
-	instances, err := s.running(ctx)
+	c, err := s.candidates(ctx, "")
 	if err != nil {
 		return "", err
 	}
+	inst, more, err := c.next(ctx)
+	if err != nil {
+		return "", err
+	}
+	if inst == nil {
+		return "", c.noneUsable()
+	}
+	s.current = aws.ToString(inst.InstanceId)
+	s.hasAlternatives = more
+	s.logSelected(*inst, c.matching)
+	return s.current, nil
+}
+
+// candidates are the instances to try, in order of preference.
+type candidates struct {
+	s        *selector
+	matching int
+	usable   []ec2types.Instance
+	rest     []ec2types.Instance // not looked up in SSM yet
+}
+
+// candidates looks up the running instances, other than the one with ID except.
+func (s *selector) candidates(ctx context.Context, except string) (*candidates, error) {
+	instances, err := s.running(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if len(instances) == 0 {
-		return "", fmt.Errorf("no running instance matches %s", formatFilters(s.filters))
+		return nil, fmt.Errorf("no running instance matches %s", formatFilters(s.filters))
 	}
-	slices.SortFunc(instances, s.compare)
-	for batch := range slices.Chunk(instances, ssmBatch) {
-		usable, err := s.usable(ctx, batch)
+	s.pruneFailed(instances)
+	c := &candidates{s: s, matching: len(instances)}
+	c.rest = slices.DeleteFunc(instances, func(i ec2types.Instance) bool { return aws.ToString(i.InstanceId) == except })
+	slices.SortFunc(c.rest, s.compare)
+	return c, nil
+}
+
+// next returns the next usable instance, or nil if there is none, and whether
+// there are more.
+func (c *candidates) next(ctx context.Context) (inst *ec2types.Instance, more bool, err error) {
+	for len(c.usable) < 2 && len(c.rest) > 0 {
+		batch := c.rest[:min(len(c.rest), ssmBatch)]
+		usable, err := c.s.usable(ctx, batch)
 		if err != nil {
-			return "", err
+			if len(c.usable) > 0 {
+				break // only whether there are more is unknown
+			}
+			return nil, false, err
 		}
-		i := slices.IndexFunc(batch, func(i ec2types.Instance) bool { return usable[aws.ToString(i.InstanceId)] })
-		if i < 0 {
-			continue
+		for _, i := range batch {
+			if usable[aws.ToString(i.InstanceId)] {
+				c.usable = append(c.usable, i)
+			}
 		}
-		s.current = aws.ToString(batch[i].InstanceId)
-		attrs := []any{"instance", s.current, "name", nameTag(batch[i]), "vpc", aws.ToString(batch[i].VpcId)}
-		if p := batch[i].Placement; p != nil {
-			attrs = append(attrs, "zone", aws.ToString(p.AvailabilityZone))
-		}
-		s.log.Info("selected instance", append(attrs, "matching", len(instances))...)
-		return s.current, nil
+		c.rest = c.rest[len(batch):]
 	}
-	return "", fmt.Errorf("none of the %d running instances that match %s is online in SSM with agent version 3.1.1374.0 or later",
-		len(instances), formatFilters(s.filters))
+	if len(c.usable) == 0 {
+		return nil, false, nil
+	}
+	inst, c.usable = &c.usable[0], c.usable[1:]
+	return inst, len(c.usable) > 0, nil
+}
+
+func (c *candidates) noneUsable() error {
+	return fmt.Errorf("none of the %d running instances that match %s is online in SSM with agent version 3.1.1374.0 or later",
+		c.matching, formatFilters(c.s.filters))
+}
+
+func (s *selector) logSelected(inst ec2types.Instance, matching int) {
+	attrs := []any{"instance", aws.ToString(inst.InstanceId), "name", nameTag(inst), "vpc", aws.ToString(inst.VpcId)}
+	if p := inst.Placement; p != nil {
+		attrs = append(attrs, "zone", aws.ToString(p.AvailabilityZone))
+	}
+	s.log.Info("selected instance", append(attrs, "matching", matching)...)
+}
+
+func (s *selector) pruneFailed(instances []ec2types.Instance) {
+	if len(s.failed) == 0 {
+		return
+	}
+	live := make(map[string]struct{}, len(instances))
+	for _, i := range instances {
+		live[aws.ToString(i.InstanceId)] = struct{}{}
+	}
+	for id := range s.failed {
+		if _, ok := live[id]; !ok {
+			delete(s.failed, id)
+		}
+	}
 }
 
 // compare orders instances by preference. It is deterministic because instances
@@ -214,7 +330,7 @@ func (s *selector) compare(a, b ec2types.Instance) int {
 	}
 	idA, idB := aws.ToString(a.InstanceId), aws.ToString(b.InstanceId)
 	return cmp.Or(
-		s.failed[idA].Compare(s.failed[idB]), // the zero time if it never failed
+		cmp.Compare(s.failed[idA], s.failed[idB]), // 0 if it never failed
 		cmp.Compare(spot(a), spot(b)),
 		aws.ToTime(a.LaunchTime).Compare(aws.ToTime(b.LaunchTime)),
 		cmp.Compare(idA, idB),
@@ -267,13 +383,19 @@ func (s *selector) usable(ctx context.Context, instances []ec2types.Instance) (m
 }
 
 func supportedAgent(version string) bool {
+	if version == "" {
+		return false
+	}
 	var parsed []int
 	for part := range strings.SplitSeq(version, ".") {
 		n, err := strconv.Atoi(part)
-		if err != nil {
+		if err != nil || n < 0 {
 			return false
 		}
 		parsed = append(parsed, n)
+	}
+	for len(parsed) < len(minAgentVersion) {
+		parsed = append(parsed, 0)
 	}
 	return slices.Compare(parsed, minAgentVersion) >= 0
 }
