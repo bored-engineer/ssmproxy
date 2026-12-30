@@ -118,6 +118,9 @@ func socksHandshake(rw io.ReadWriter) (destination, error) {
 		return none, err
 	}
 	// Checked last, because closing with unread data could lose the reply.
+	if req[2] != 0 {
+		return none, &socksError{socksGeneralFailure, errors.New("nonzero reserved byte")}
+	}
 	if req[1] != socksConnect {
 		return none, &socksError{socksUnsupportedCommand, fmt.Errorf("unsupported command %d", req[1])}
 	}

@@ -388,3 +388,27 @@ func TestSupportedAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestSoleReplacementGetsFullTimeout(t *testing.T) {
+	f := &fakeInstances{instances: []ec2types.Instance{launched("a", 1), launched("b", 2)}}
+	s := newSelector(f)
+	if _, err := s.target(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The old instance was terminated. After failover only b is left.
+	f.instances = f.instances[1:]
+	start := func(ctx context.Context, id string) (forwarder, error) {
+		if id == "a" {
+			return nil, &ssmtypes.TargetNotConnected{}
+		}
+		if _, ok := ctx.Deadline(); ok {
+			t.Error("sole remaining instance got a shortened timeout")
+		}
+		return &fakeForwarder{}, nil
+	}
+	for range 2 {
+		if _, err := s.forward(t.Context(), start); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

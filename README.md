@@ -57,12 +57,13 @@ ssmproxy --profile prod --region us-east-1 vpc-0123456789abcdef0 tag:Role=bastio
 | `mi-…`, `ecs:<cluster>_<task ID>_<runtime ID>` | A hybrid-activated node or ECS container, which can't be combined with other targets |
 
 Names and values may contain the wildcards `*` and `?`, which need quotes in most shells. Several targets narrow down the
-selection, except that those of the same kind are alternatives: `vpc-a vpc-b tag:Role=bastion` is a bastion in either
-VPC, and `i-a i-b` is either instance. The instances of an Auto Scaling group have the tag
+selection. Targets of the same kind are alternatives. For example, `vpc-01234567 vpc-89abcdef tag:Role=bastion` selects
+a bastion in either VPC, and `i-01234567 i-89abcdef` selects either instance. Use full IDs, since short names like
+`vpc-a` are matched against the `Name` tag. The instances of an Auto Scaling group have the tag
 `tag:aws:autoscaling:groupName=<name>`.
 
-Only instances that are running, online in SSM and have a [supported agent](#requirements) are considered. If there are
-several, the first of these is used:
+When you specify a single instance ID, the proxy uses it directly. For automatic selection, only instances that are
+running, online in SSM and have a [supported agent](#requirements) are considered. The proxy prefers instances in this order:
 
 1. On-demand instances before spot instances
 2. Those launched longest ago first
@@ -125,8 +126,8 @@ pg_dump --host=127.0.0.1 --username=me --format=directory --jobs=4 --file=dump a
 ```
 
 A single connection does not get any faster, as it can't be split over sessions. Another session is started when all
-others of the destination are in use, even if their connections are silent, and the new connection waits for it. If it
-can't be started, or not within 10 seconds, the connection shares one of the others.
+others of the destination are in use, even if their connections are silent, and the new connection waits for it. If
+startup fails or takes longer than 10 seconds, the connection shares another session as soon as one is available.
 
 ## How it works
 

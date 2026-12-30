@@ -250,6 +250,8 @@ func TestRejectedRequests(t *testing.T) {
 		"plain HTTP bracketed host":      "GET http://[db.internal]/ HTTP/1.1\r\nHost: [db.internal]\r\n\r\n",
 		"plain HTTP bracketed host port": "GET http://[db.internal]:80/ HTTP/1.1\r\nHost: [db.internal]:80\r\n\r\n",
 		"SSM parameter":                  "CONNECT {{ssm:secret}}:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"CONNECT bracketed hostname":     "CONNECT [localhost]:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"CONNECT bracketed IPv4":         "CONNECT [127.0.0.1]:443 HTTP/1.1\r\nHost: x\r\n\r\n",
 		"CONNECT no port":                "CONNECT db.internal HTTP/1.1\r\nHost: db.internal\r\n\r\n",
 	} {
 		conn := dialTCP(t, addr)
@@ -263,6 +265,7 @@ func TestRejectedRequests(t *testing.T) {
 		"no acceptable method": {"\x05\x01\x02", "\x05\xff"},
 		"zero methods":         {"\x05\x00", "\x05\xff"},
 		"BIND":                 {"\x05\x01\x00\x05\x02\x00\x01\x0a\x00\x00\x01\x00\x50", "\x05\x00\x05\x07"},
+		"reserved byte":        {"\x05\x01\x00\x05\x01\x01\x01\x7f\x00\x00\x01\x00\x50", "\x05\x00\x05\x01"},
 		"address type":         {"\x05\x01\x00\x05\x01\x00\x09", "\x05\x00\x05\x08"},
 		"SSM parameter":        {"\x05\x01\x00\x05\x01\x00\x03\x07{{ssm:a\x00\x50", "\x05\x00\x05\x01"},
 	} {
@@ -537,13 +540,13 @@ func TestPool(t *testing.T) {
 		t1, t2 := p.tunnels[dst][0], p.tunnels[dst][1]
 		p.mu.Unlock()
 		c1.Close() // t1 has 0 active, t2 has 1 active
-		if got := p.acquireReady(dst, t1); got != t2 {
-			t.Fatalf("acquireReady(dst, t1) = %v, want t2", got)
+		if got, _ := p.acquireReady(t1); got != t2 {
+			t.Fatalf("acquireReady(t1) = %v, want t2", got)
 		}
 		p.release(t2)
 		p.remove(t2)
-		if got := p.acquireReady(dst, t1); got != nil {
-			t.Fatalf("acquireReady(dst, t1) = %v, want nil", got)
+		if got, _ := p.acquireReady(t1); got != nil {
+			t.Fatalf("acquireReady(t1) = %v, want nil", got)
 		}
 	})
 }
@@ -608,9 +611,12 @@ func TestPoolMultipleSessions(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				if _, err := p.Dial(t.Context(), dst); err != nil {
+				conn, err := p.Dial(t.Context(), dst)
+				if err != nil {
 					t.Error(err)
+					return
 				}
+				t.Cleanup(func() { conn.Close() })
 			})
 		}
 		wg.Wait()
@@ -723,9 +729,12 @@ func TestPoolMultipleSessions(t *testing.T) {
 		defer p.Close()
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			if _, err := p.Dial(t.Context(), dst); err != nil {
+			conn, err := p.Dial(t.Context(), dst)
+			if err != nil {
 				t.Error(err)
+				return
 			}
+			conn.Close()
 		})
 		count := func() int { mu.Lock(); defer mu.Unlock(); return len(started) }
 		eventually(t, "the first session to start", func() bool { return count() == 1 })
@@ -1010,13 +1019,14 @@ func TestParseHTTPHost(t *testing.T) {
 		{"db.internal:", "db.internal:80"},
 		{"db.internal:8080", "db.internal:8080"},
 		{"[fd00::1]", "[fd00::1]:80"},
+		{"fd00::1", ""},
 		{"[fd00::1]:8080", "[fd00::1]:8080"},
 		{"[db.internal]", ""},
 		{"[db.internal]:80", ""},
 		{"[10.0.0.1]", ""},
 		{"[fe80::1%eth0]", ""},
 	} {
-		dst, err := parseHTTPHost(tc.in)
+		dst, err := parseHTTPHost(tc.in, "80")
 		if got := dst.String(); (err == nil) != (tc.want != "") || err == nil && got != tc.want {
 			t.Errorf("parseHTTPHost(%q): got %q, %v, want %q", tc.in, got, err, tc.want)
 		}

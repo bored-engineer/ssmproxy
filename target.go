@@ -190,7 +190,9 @@ func (s *selector) forward(ctx context.Context, start func(ctx context.Context, 
 		fwd, err := tryInstance(id, more)
 		if err == nil {
 			s.current = id
-			s.hasAlternatives = more || startErr != nil
+			// Earlier attempts failed and may no longer be running. Only
+			// shorten the next attempt for a known usable alternative.
+			s.hasAlternatives = more
 			s.logSelected(*inst, c.matching)
 			return fwd, nil
 		}

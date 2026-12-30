@@ -37,7 +37,7 @@ type server struct {
 func (s *server) Serve(ctx context.Context, l net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 
-	handler := s.httpHandler()
+	handler := s.httpHandler(ctx)
 	defer handler.close()
 	web := &connListener{ctx: ctx, addr: l.Addr(), conns: make(chan net.Conn)}
 	srv := &http.Server{

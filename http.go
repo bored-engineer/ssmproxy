@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -20,6 +19,7 @@ import (
 // forwards plain HTTP requests.
 type httpHandler struct {
 	s         *server
+	serveCtx  context.Context
 	transport *http.Transport
 	forward   *httputil.ReverseProxy
 
@@ -28,8 +28,8 @@ type httpHandler struct {
 	active  sync.WaitGroup // all in-flight HTTP and CONNECT handlers
 }
 
-func (s *server) httpHandler() *httpHandler {
-	h := &httpHandler{s: s}
+func (s *server) httpHandler(serveCtx context.Context) *httpHandler {
+	h := &httpHandler{s: s, serveCtx: serveCtx}
 	idleTimeout := 30 * time.Second
 	if s.idle > 0 && s.idle < idleTimeout {
 		idleTimeout = s.idle
@@ -44,6 +44,11 @@ func (s *server) httpHandler() *httpHandler {
 			if err != nil {
 				return nil, err
 			}
+			// Transport can keep dialing after the request has ended.
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(serveCtx, cancel)
+			defer stop()
 			return s.connect(ctx, dst)
 		},
 		DisableCompression:    true, // the client decides
@@ -59,7 +64,7 @@ func (s *server) httpHandler() *httpHandler {
 			// proxy should pass on what the client sent.
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-				if v, ok := r.In.Header[name]; ok {
+				if v, ok := r.In.Header[name]; ok && !connectionHeader(r.In.Header, name) {
 					r.Out.Header[name] = slices.Clone(v)
 				}
 			}
@@ -70,6 +75,19 @@ func (s *server) httpHandler() *httpHandler {
 		},
 	}
 	return h
+}
+
+// Headers named by Connection apply only to this hop. Never restore them
+// after ReverseProxy has stripped them.
+func connectionHeader(header http.Header, name string) bool {
+	for _, line := range header.Values("Connection") {
+		for token := range strings.SplitSeq(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // clientKey is the context key of the connection of a request.
@@ -94,16 +112,22 @@ func (h *httpHandler) close() {
 	h.transport.CloseIdleConnections()
 }
 
-func parseHTTPHost(hostport string) (destination, error) {
+// An empty defaultPort requires an explicit port, as for CONNECT.
+func parseHTTPHost(hostport, defaultPort string) (destination, error) {
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
+		if defaultPort == "" {
+			return destination{}, err
+		}
 		host = hostport
 		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 			host = host[1 : len(host)-1]
+		} else if strings.Contains(host, ":") {
+			return destination{}, err
 		}
-		port = "80"
-	} else if port == "" {
-		port = "80"
+	}
+	if port == "" {
+		port = defaultPort
 	}
 	if strings.HasPrefix(hostport, "[") {
 		addr, err := netip.ParseAddr(host)
@@ -124,7 +148,7 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodConnect:
 		h.connect(w, r)
 	case r.URL.Scheme == "http" && r.URL.Host != "":
-		if _, err := parseHTTPHost(r.URL.Host); err != nil {
+		if _, err := parseHTTPHost(r.URL.Host, "80"); err != nil {
 			http.Error(w, "ssmproxy: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -146,17 +170,15 @@ func (h *httpHandler) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ssmproxy: invalid CONNECT target", http.StatusBadRequest)
 		return
 	}
-	host, port, err := net.SplitHostPort(r.URL.Host)
+	dst, err := parseHTTPHost(r.URL.Host, "")
 	if err != nil {
 		http.Error(w, "ssmproxy: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	dst, err := parseDestination(host, port)
-	if err != nil {
-		http.Error(w, "ssmproxy: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	remote, err := h.s.connect(r.Context(), dst)
+	// net/http cancels the request when it reads EOF, even if the client
+	// only half-closed while waiting for CONNECT. Keep the read side alive
+	// through the dial and let relay handle EOF and server shutdown.
+	remote, err := h.s.connect(h.serveCtx, dst)
 	if err != nil {
 		badGateway(w, err)
 		return
@@ -167,16 +189,14 @@ func (h *httpHandler) connect(w http.ResponseWriter, r *http.Request) {
 		badGateway(w, err)
 		return
 	}
-	// Reading EOF through rw would cancel the context of the request, and with it
-	// the rest of the response. Only take what it has already read.
-	early, _ := rw.Reader.Peek(rw.Reader.Buffered())
-	client := &bufferedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(early), conn)}
+	// The client may have sent tunnel data along with CONNECT.
+	client := &bufferedConn{Conn: conn, r: rw.Reader}
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		_ = conn.Close()
 		_ = remote.Close()
 		return
 	}
-	h.s.tunnel(r.Context(), dst, client, remote)
+	h.s.tunnel(h.serveCtx, dst, client, remote)
 }
 
 func badGateway(w http.ResponseWriter, err error) {

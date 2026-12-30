@@ -132,8 +132,9 @@ type tunnel struct {
 	err   error
 
 	// Protected by pool.mu.
-	active int // connections, including those being dialed
-	timer  *time.Timer
+	active      int // connections, including those being dialed
+	timer       *time.Timer
+	alternative chan struct{} // closed when another session for dst starts
 }
 
 func newPool(forward func(context.Context, destination) (forwarder, error), idle time.Duration, log *slog.Logger) *pool {
@@ -156,6 +157,9 @@ func newPool(forward func(context.Context, destination) (forwarder, error), idle
 func (p *pool) Dial(ctx context.Context, dst destination) (net.Conn, error) {
 	var startErr error // why a session could not be started
 	for failures, retries := 0, 0; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		t, err := p.acquire(dst, startErr == nil)
 		if err != nil {
 			return nil, err
@@ -163,16 +167,7 @@ func (p *pool) Dial(ctx context.Context, dst destination) (net.Conn, error) {
 		if t == nil {
 			return nil, startErr
 		}
-		if startErr != nil {
-			p.log.Warn("using another session, as one could not be started", "destination", dst.String(), "error", startErr)
-		}
-		if !t.wait(ctx, p.share) {
-			if other := p.acquireReady(dst, t); other != nil {
-				p.log.Warn("using another session", "destination", dst.String(), "error", errSlowStart)
-				p.release(t)
-				t = other
-			}
-		}
+		t = p.wait(ctx, t, startErr)
 		conn, err := t.dial(ctx)
 		if err == nil {
 			return &pooledConn{Conn: conn, release: sync.OnceFunc(func() { p.release(t) })}, nil
@@ -238,21 +233,62 @@ func (p *pool) acquire(dst destination, start bool) (*tunnel, error) {
 	return t, nil
 }
 
-// acquireReady returns the session of dst with the fewest connections of those
-// that have started, excluding exclude, or nil if there is none.
-func (p *pool) acquireReady(dst destination, exclude *tunnel) *tunnel {
+// wait gives t a head start unless a previous start already failed. Once
+// sharing is allowed, keep watching for alternatives: starts are serialized,
+// so even the first session may still be pending when the timer fires.
+func (p *pool) wait(ctx context.Context, t *tunnel, startErr error) *tunnel {
+	if startErr == nil {
+		timer := time.NewTimer(p.share)
+		defer timer.Stop()
+		select {
+		case <-t.ready:
+			return t
+		case <-ctx.Done():
+			return t
+		case <-timer.C:
+		}
+	} else {
+		p.log.Warn("using another session, as one could not be started", "destination", t.dst.String(), "error", startErr)
+	}
+	for !t.usable() {
+		other, started := p.acquireReady(t)
+		if other != nil {
+			if startErr == nil {
+				p.log.Warn("using another session", "destination", t.dst.String(), "error", errSlowStart)
+			}
+			p.release(t)
+			return other
+		}
+		select {
+		case <-t.ready:
+			return t
+		case <-ctx.Done():
+			return t
+		case <-started:
+		}
+	}
+	return t
+}
+
+// acquireReady returns the least busy ready alternative, or a notification
+// that one may be available. Subscribe under the same lock as the lookup.
+func (p *pool) acquireReady(exclude *tunnel) (*tunnel, <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var t *tunnel
-	for _, other := range p.tunnels[dst] {
+	for _, other := range p.tunnels[exclude.dst] {
 		if other != exclude && other.usable() && (t == nil || other.active < t.active) {
 			t = other
 		}
 	}
 	if t != nil {
 		t.use()
+		return t, nil
 	}
-	return t
+	if exclude.alternative == nil {
+		exclude.alternative = make(chan struct{})
+	}
+	return nil, exclude.alternative
 }
 
 // use adds a connection to t. It is called with pool.mu held.
@@ -320,8 +356,16 @@ func (p *pool) run(t *tunnel) {
 		return
 	}
 	log.Info("session started", "took", time.Since(begin).Round(time.Millisecond))
+	p.mu.Lock()
 	t.fwd = fwd
 	close(t.ready)
+	for _, other := range p.tunnels[t.dst] {
+		if other.alternative != nil {
+			close(other.alternative)
+			other.alternative = nil
+		}
+	}
+	p.mu.Unlock()
 
 	select {
 	case <-fwd.Done():
@@ -361,21 +405,6 @@ func (p *pool) abandoned(t *tunnel) bool {
 	}
 	p.removeLocked(t)
 	return true
-}
-
-// wait reports whether the session of t started or failed to within d. It also
-// returns once ctx is done.
-func (t *tunnel) wait(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-t.ready:
-		return true
-	case <-timer.C:
-		return false
-	case <-ctx.Done():
-		return true // which dial reports
-	}
 }
 
 func (t *tunnel) dial(ctx context.Context) (net.Conn, error) {
